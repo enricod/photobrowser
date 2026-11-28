@@ -4,7 +4,13 @@
 //! favourite (its desktop ID, in the config). Inside a Flatpak sandbox other programs are
 //! invisible, so both actions go through the desktop portal instead: "Open With…" shows the
 //! system's chooser, and the favourite is the system's default app for the file type.
+//!
+//! "Open in Argento" hands the photo to Argento, the black-and-white editor, over D-Bus
+//! (`org.freedesktop.Application.Open`): that starts Argento if needed, and works from
+//! inside the sandbox too, given `--talk-name` for Argento's ID. Argento does not read RAW
+//! files, so a RAW is first developed to a 16-bit TIFF beside it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -13,6 +19,10 @@ use gtk::{gio, glib};
 
 use super::state::AppState;
 use crate::media::Item;
+
+/// Argento's application ID, also its D-Bus name.
+const ARGENTO: &str = "io.github.enricod.Argento";
+const ARGENTO_PATH: &str = "/io/github/enricod/Argento";
 
 /// True when running inside a Flatpak sandbox.
 pub fn in_sandbox() -> bool {
@@ -88,6 +98,112 @@ pub fn open_with(state: &Rc<AppState>) {
     } else {
         choose(state, path);
     }
+}
+
+/// What Argento gets for an item.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ForArgento {
+    /// A JPEG, PNG or TIFF, opened as it is.
+    File(PathBuf),
+    /// A RAW, developed first to a 16-bit TIFF (unless that exists already, which keeps
+    /// Argento's edits of it).
+    Develop { raw: PathBuf, tiff: PathBuf },
+}
+
+/// The RAW of an item if it has one, since it holds more tonal range than the camera's
+/// JPEG; otherwise its only file.
+pub fn for_argento(item: &Item) -> ForArgento {
+    match item.raw_file() {
+        Some(raw) => ForArgento::Develop {
+            raw: raw.path.clone(),
+            tiff: developed_tiff(&raw.path),
+        },
+        None => ForArgento::File(item.display_file().path.clone()),
+    }
+}
+
+/// Where a RAW is developed for Argento: beside it, named after it (`IMG_1.CR3` →
+/// `IMG_1.CR3.tif`). The different stem keeps a RAW+JPEG pair paired.
+pub fn developed_tiff(raw: &Path) -> PathBuf {
+    let mut name = raw.as_os_str().to_owned();
+    name.push(".tif");
+    PathBuf::from(name)
+}
+
+/// Opens the photo in Argento.
+pub fn open_in_argento(state: &Rc<AppState>) {
+    let targets = state.rating_targets();
+    let target = match targets.as_slice() {
+        [one] => one.with_item(for_argento),
+        [] => {
+            state.toast("Select a photo first");
+            return;
+        }
+        _ => {
+            state.toast("Select a single photo to open it in Argento");
+            return;
+        }
+    };
+    match target {
+        ForArgento::File(path) => send_to_argento(state, path),
+        ForArgento::Develop { tiff, .. } if tiff.exists() => send_to_argento(state, tiff),
+        ForArgento::Develop { raw, tiff } => {
+            state.toast(&format!("Developing {} for Argento…", file_name(&raw)));
+            let s = state.clone();
+            glib::spawn_future_local(async move {
+                let developing = tiff.clone();
+                let result = gio::spawn_blocking(move || {
+                    crate::decode::raw::develop_tiff(&raw, &developing)
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => send_to_argento(&s, tiff),
+                    Ok(Err(e)) => s.toast(&format!("Couldn't develop the RAW: {e}")),
+                    Err(_) => s.toast("Couldn't develop the RAW: the developer crashed"),
+                }
+            });
+        }
+    }
+}
+
+/// Asks Argento to open `path`, starting it if needed.
+fn send_to_argento(state: &Rc<AppState>, path: PathBuf) {
+    // The activation token lets Argento's window come to the front.
+    let mut platform_data: HashMap<String, glib::Variant> = HashMap::new();
+    let context = WidgetExt::display(&state.widgets().window).app_launch_context();
+    if let Some(token) = context.startup_notify_id(None::<&gio::AppInfo>, &[]) {
+        platform_data.insert("activation-token".into(), token.to_variant());
+        platform_data.insert("desktop-startup-id".into(), token.to_variant());
+    }
+    let uris = vec![gio::File::for_path(&path).uri().to_string()];
+    let parameters = (uris, platform_data).to_variant();
+
+    let s = state.clone();
+    let name = file_name(&path);
+    glib::spawn_future_local(async move {
+        let result = async {
+            let bus = gio::bus_get_future(gio::BusType::Session).await?;
+            bus.call_future(
+                Some(ARGENTO),
+                ARGENTO_PATH,
+                "org.freedesktop.Application",
+                "Open",
+                Some(&parameters),
+                None,
+                gio::DBusCallFlags::NONE,
+                -1,
+            )
+            .await
+        }
+        .await;
+        match result {
+            Ok(_) => s.toast(&format!("Opening {name} in Argento…")),
+            Err(e) if e.matches(gio::DBusError::ServiceUnknown) => {
+                s.toast("Argento is not installed")
+            }
+            Err(e) => s.toast(&format!("Couldn't open {name} in Argento: {e}")),
+        }
+    });
 }
 
 fn file_name(path: &Path) -> String {
@@ -249,6 +365,41 @@ mod tests {
         let items = group_into_items(vec![mf("/p/IMG_1.JPG"), mf("/p/IMG_1.CR3")]);
         assert_eq!(items.len(), 1);
         assert_eq!(file_to_open(&items[0]), PathBuf::from("/p/IMG_1.CR3"));
+    }
+
+    #[test]
+    fn argento_gets_the_raw_of_a_pair_developed_beside_it() {
+        let items = group_into_items(vec![mf("/p/IMG_1.JPG"), mf("/p/IMG_1.CR3")]);
+        assert_eq!(
+            for_argento(&items[0]),
+            ForArgento::Develop {
+                raw: PathBuf::from("/p/IMG_1.CR3"),
+                tiff: PathBuf::from("/p/IMG_1.CR3.tif"),
+            }
+        );
+    }
+
+    #[test]
+    fn argento_gets_a_lone_jpeg_png_or_tiff_as_is() {
+        for path in ["/p/a.jpg", "/p/b.png", "/p/c.tif"] {
+            let items = group_into_items(vec![mf(path)]);
+            assert_eq!(
+                for_argento(&items[0]),
+                ForArgento::File(PathBuf::from(path))
+            );
+        }
+    }
+
+    #[test]
+    fn the_developed_tiff_stays_out_of_the_pair() {
+        let tiff = developed_tiff(Path::new("/p/IMG_1.CR3"));
+        let items = group_into_items(vec![
+            mf("/p/IMG_1.JPG"),
+            mf("/p/IMG_1.CR3"),
+            mf(tiff.to_str().unwrap()),
+        ]);
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|i| i.is_pair()));
     }
 
     #[test]

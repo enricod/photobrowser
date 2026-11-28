@@ -117,11 +117,45 @@ impl Raw {
 
     /// Demosaics the sensor data to 8-bit sRGB. Output is already upright.
     pub fn decode(self, half_size: bool) -> Result<Rgba, LibRawError> {
+        let (w, h, rgb) = self.process(half_size, 8)?;
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        for px in rgb.as_chunks::<3>().0 {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        Ok(Rgba::new(w, h, rgba))
+    }
+
+    /// Demosaics the sensor data at full size to 16-bit RGB, with the sRGB transfer curve
+    /// (not LibRaw's default BT.709 one): an image to edit further. Output is already
+    /// upright.
+    pub fn decode16(self) -> Result<Rgb16, LibRawError> {
+        unsafe {
+            let params = &mut (*self.ptr).params;
+            params.gamm[0] = 1.0 / 2.4;
+            params.gamm[1] = 12.92;
+        }
+        let (width, height, bytes) = self.process(false, 16)?;
+        let data = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_ne_bytes(*b))
+            .collect();
+        Ok(Rgb16 {
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// Demosaics with the camera's white balance and returns width, height and the
+    /// interleaved RGB samples, `bits` (8 or 16) per sample in native byte order.
+    fn process(self, half_size: bool, bits: u16) -> Result<(u32, u32, Vec<u8>), LibRawError> {
         unsafe {
             let params = &mut (*self.ptr).params;
             params.half_size = half_size as _;
             params.use_camera_wb = 1;
-            params.output_bps = 8;
+            params.output_bps = bits as _;
             check(sys::libraw_unpack(self.ptr))?;
             check(sys::libraw_dcraw_process(self.ptr))?;
             let mut err: c_int = 0;
@@ -137,27 +171,36 @@ impl Raw {
             // nominal (1-byte-data) size.
             let type_ = std::ptr::addr_of!((*img.0).type_).read();
             let colors = std::ptr::addr_of!((*img.0).colors).read();
-            let bits = std::ptr::addr_of!((*img.0).bits).read();
-            if type_ != sys::LibRaw_image_formats_LIBRAW_IMAGE_BITMAP || colors != 3 || bits != 8 {
+            let out_bits = std::ptr::addr_of!((*img.0).bits).read();
+            if type_ != sys::LibRaw_image_formats_LIBRAW_IMAGE_BITMAP
+                || colors != 3
+                || out_bits != bits
+            {
                 return Err(LibRawError::Format);
             }
             let width = std::ptr::addr_of!((*img.0).width).read();
             let height = std::ptr::addr_of!((*img.0).height).read();
             let data_size = std::ptr::addr_of!((*img.0).data_size).read();
             let (w, h) = (width as u32, height as u32);
+            if data_size as usize != w as usize * h as usize * 3 * usize::from(bits / 8) {
+                return Err(LibRawError::Format);
+            }
             // SAFETY: `data_ptr` is derived from the raw allocation pointer `img.0`
             // (via `addr_of!`, not through a reference), so it keeps provenance over
             // the whole allocation made by libraw_dcraw_make_mem_image, which is
             // `data_size` bytes long starting at the `data` field.
             let data_ptr = std::ptr::addr_of!((*img.0).data) as *const u8;
-            let rgb = std::slice::from_raw_parts(data_ptr, data_size as usize);
-            let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
-            for px in rgb.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            Ok(Rgba::new(w, h, rgba))
+            let data = std::slice::from_raw_parts(data_ptr, data_size as usize);
+            Ok((w, h, data.to_vec()))
         }
     }
+}
+
+/// A 16-bit RGB image: three samples per pixel, row by row.
+pub struct Rgb16 {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u16>,
 }
 
 impl Drop for Raw {

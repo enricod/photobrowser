@@ -44,6 +44,7 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
     // Relabelled with the favourite's name once the state exists (`refresh_open_menu`).
     file_ops.append(Some("Open in Favourite App…"), Some("win.open-favourite"));
     file_ops.append(Some("Open With…"), Some("win.open-with"));
+    file_ops.append(Some("Open in Argento"), Some("win.open-argento"));
     menu.append_section(None, &file_ops);
     let app_section = gio::Menu::new();
     app_section.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
@@ -204,6 +205,10 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
     let open_with = gio::ActionEntry::builder("open-with")
         .activate(move |_: &adw::ApplicationWindow, _, _| openwith::open_with(&s))
         .build();
+    let s = state.clone();
+    let open_argento = gio::ActionEntry::builder("open-argento")
+        .activate(move |_: &adw::ApplicationWindow, _, _| openwith::open_in_argento(&s))
+        .build();
     window.add_action_entries([
         preferences,
         move_to,
@@ -213,6 +218,7 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
         about,
         open_favourite,
         open_with,
+        open_argento,
     ]);
     state.refresh_open_menu();
     // Move/Copy/Organize act on what M and C act on: the grid selection, or the photo
@@ -231,7 +237,7 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
                 enable(name, targets > 0);
             }
             // Another program gets one photo at a time.
-            for name in ["open-favourite", "open-with"] {
+            for name in ["open-favourite", "open-with", "open-argento"] {
                 enable(name, targets == 1);
             }
         }

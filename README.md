@@ -105,6 +105,9 @@ The main menu (top-right of the header bar) has **Move to…**, **Copy to…** a
 **Open in ‹favourite›** / **Open With…** (hand the photo, its RAW if it has one, to
 another program such as RawTherapee; "Remember as favourite" makes `E` open it there
 directly — in the Flatpak, the system's chooser and default app are used instead),
+**Open in Argento** (hand the photo to [Argento](https://github.com/enricod/argento),
+the black-and-white editor; a RAW is first developed to a 16-bit TIFF beside it,
+`IMG_1.CR3` → `IMG_1.CR3.tif`, reused next time so Argento's edits are kept),
 **Keyboard Shortcuts**, a **Preferences** dialog for auto-advance after rating
 and the in-memory/disk cache sizes, and **About Photobrowser**.
 
