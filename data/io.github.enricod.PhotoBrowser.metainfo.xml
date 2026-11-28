@@ -26,6 +26,13 @@
     </ul>
   </description>
 
+  <screenshots>
+    <screenshot type="default">
+      <image type="source" width="2900" height="1900">https://raw.githubusercontent.com/enricod/photobrowser/v0.1.1/data/screenshots/photobrowser-grid.png</image>
+      <caption>Browse a folder as a thumbnail grid, with ratings and filters</caption>
+    </screenshot>
+  </screenshots>
+
   <launchable type="desktop-id">io.github.enricod.PhotoBrowser.desktop</launchable>
 
   <url type="homepage">https://github.com/enricod/photobrowser</url>
@@ -56,6 +63,11 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.1.1" date="2026-11-28">
+      <description>
+        <p>Open photos in Argento, the black-and-white editor. RAW files are developed to a 16-bit TIFF beside them.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-14">
       <description>
         <p>First release.</p>
