@@ -5,6 +5,9 @@
 //! The app re-runs its own binary as `photobrowser --libraw-helper preview <edge> <path>` or
 //! `... full <path>`. The helper writes `MAGIC ‖ width ‖ height ‖ orientation ‖ RGBA` to stdout
 //! (integers little-endian), or a message to stderr with exit status 1.
+//!
+//! `... tiff <raw> <tiff>` develops the RAW to a 16-bit TIFF file instead, and writes
+//! nothing to stdout.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -24,9 +27,21 @@ const HEADER_LEN: usize = 4 + 4 + 4 + 1;
 /// How long a helper may run before it is killed.
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FULL_TIMEOUT: Duration = Duration::from_secs(120);
+pub const TIFF_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Helper-mode entry point; `args` follow `HELPER_FLAG`. Returns the process exit status.
 pub fn helper_main(args: Vec<OsString>) -> i32 {
+    if let [mode, raw_path, tiff_path] = args.as_slice()
+        && mode == "tiff"
+    {
+        return match raw::libraw_develop_tiff(Path::new(raw_path), Path::new(tiff_path)) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
     let result = match args.as_slice() {
         [mode, edge, path] if mode == "preview" => match edge.to_str().and_then(|e| e.parse().ok())
         {
@@ -58,7 +73,7 @@ pub fn helper_main(args: Vec<OsString>) -> i32 {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: {HELPER_FLAG} preview <edge> <path> | full <path>");
+    eprintln!("usage: {HELPER_FLAG} preview <edge> <path> | full <path> | tiff <raw> <tiff>");
     2
 }
 
@@ -75,6 +90,11 @@ pub fn preview_args(path: &Path, target_edge: u32) -> Vec<OsString> {
 /// Arguments for a full-resolution decode of `path`.
 pub fn full_args(path: &Path) -> Vec<OsString> {
     vec![HELPER_FLAG.into(), "full".into(), path.into()]
+}
+
+/// Arguments for developing `raw` to a 16-bit TIFF at `tiff`.
+pub fn tiff_args(raw: &Path, tiff: &Path) -> Vec<OsString> {
+    vec![HELPER_FLAG.into(), "tiff".into(), raw.into(), tiff.into()]
 }
 
 pub fn encode(img: &Rgba, orientation: u8) -> Vec<u8> {
@@ -110,6 +130,21 @@ pub fn run_helper(
     args: &[OsString],
     timeout: Duration,
 ) -> Result<(Rgba, u8), DecodeError> {
+    decode(run(program, args, timeout)?).map_err(DecodeError::Raw)
+}
+
+/// Runs `program` with `args` as a helper that produces a file rather than an image.
+pub fn run_helper_to_file(
+    program: &Path,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<(), DecodeError> {
+    run(program, args, timeout).map(|_| ())
+}
+
+/// Runs the helper to completion and returns its stdout. A crash (signal), a timeout (the
+/// helper is killed) or a failure exit become `DecodeError::Raw`.
+fn run(program: &Path, args: &[OsString], timeout: Duration) -> Result<Vec<u8>, DecodeError> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -149,7 +184,7 @@ pub fn run_helper(
             message
         }));
     }
-    decode(stdout).map_err(DecodeError::Raw)
+    Ok(stdout)
 }
 
 fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
@@ -232,6 +267,7 @@ mod tests {
     #[test]
     fn unknown_helper_arguments_are_a_usage_error() {
         assert_eq!(helper_main(vec!["bogus".into()]), 2);
+        assert_eq!(helper_main(vec!["tiff".into(), "/p".into()]), 2);
         assert_eq!(
             helper_main(vec!["preview".into(), "x".into(), "/p".into()]),
             2

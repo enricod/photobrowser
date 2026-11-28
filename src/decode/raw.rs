@@ -2,7 +2,7 @@ use std::path::Path;
 
 use super::{DecodeError, Rgba, helper, jpeg};
 use crate::exif;
-use crate::libraw::{Raw, flip_to_orientation};
+use crate::libraw::{Raw, Rgb16, flip_to_orientation};
 
 /// Full view never uses a preview smaller than this.
 const MIN_FULL_PREVIEW_EDGE: u32 = 1024;
@@ -40,6 +40,72 @@ pub fn decode_raw_full(path: &Path) -> Result<Rgba, DecodeError> {
         || libraw_full(path),
     )
     .map(|(img, _)| img)
+}
+
+/// Develops `raw` at full resolution to a 16-bit sRGB TIFF at `tiff` (slow: a few seconds),
+/// in the helper process. `tiff` is written under a temporary name, then renamed, so it is
+/// never left half written.
+#[cfg(not(test))]
+pub fn develop_tiff(raw: &Path, tiff: &Path) -> Result<(), DecodeError> {
+    match helper::current_program() {
+        Ok(program) => {
+            match helper::run_helper_to_file(
+                &program,
+                &helper::tiff_args(raw, tiff),
+                helper::TIFF_TIMEOUT,
+            ) {
+                Err(DecodeError::Io(e)) => {
+                    eprintln!("RAW decoder helper unavailable ({e}); developing in-process");
+                    libraw_develop_tiff(raw, tiff)
+                }
+                other => other,
+            }
+        }
+        Err(e) => {
+            eprintln!("RAW decoder helper unavailable ({e}); developing in-process");
+            libraw_develop_tiff(raw, tiff)
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn develop_tiff(raw: &Path, tiff: &Path) -> Result<(), DecodeError> {
+    libraw_develop_tiff(raw, tiff)
+}
+
+/// The LibRaw part of `develop_tiff`. Runs inside the helper process.
+pub fn libraw_develop_tiff(raw: &Path, tiff: &Path) -> Result<(), DecodeError> {
+    let image = Raw::open(raw)?.decode16()?;
+    write_tiff16(&image, tiff)
+}
+
+/// Writes a 16-bit RGB TIFF, under a temporary name first.
+fn write_tiff16(image: &Rgb16, path: &Path) -> Result<(), DecodeError> {
+    use image::ImageEncoder;
+    use std::io::Write;
+
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".part");
+    let temporary = std::path::PathBuf::from(temporary);
+    let write = || -> Result<(), DecodeError> {
+        let bytes: Vec<u8> = image.data.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&temporary)?);
+        image::codecs::tiff::TiffEncoder::new(&mut file)
+            .write_image(
+                &bytes,
+                image.width,
+                image.height,
+                image::ExtendedColorType::Rgb16,
+            )
+            .map_err(|e| DecodeError::Image(e.to_string()))?;
+        file.flush()?;
+        file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
 }
 
 /// Runs a LibRaw decode in a helper process (see `helper`), so a crash inside LibRaw cannot
@@ -114,6 +180,34 @@ mod tests {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| FileKind::from_path(p) == Some(FileKind::Raw))
             .collect()
+    }
+
+    #[test]
+    fn a_tiff16_is_written_whole_and_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("IMG_1.CR3.tif");
+        let image = Rgb16 {
+            width: 2,
+            height: 1,
+            data: vec![0, 1000, 65535, 300, 40000, 7],
+        };
+        write_tiff16(&image, &path).unwrap();
+        let back = image::open(&path).unwrap().into_rgb16();
+        assert_eq!(back.dimensions(), (2, 1));
+        assert_eq!(back.into_raw(), image.data);
+        // No temporary file is left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn samples_develop_to_tiff16() {
+        let dir = tempfile::tempdir().unwrap();
+        for raw in samples() {
+            let tiff = dir.path().join("out.tif");
+            develop_tiff(&raw, &tiff).unwrap_or_else(|e| panic!("{}: {e}", raw.display()));
+            let back = image::open(&tiff).unwrap();
+            assert_eq!(back.color(), image::ColorType::Rgb16, "{}", raw.display());
+        }
     }
 
     #[test]

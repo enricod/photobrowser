@@ -24,6 +24,8 @@ finish-args:
   - --filesystem=xdg-run/gvfs
   - --filesystem=xdg-run/gvfsd
   - --talk-name=org.gtk.vfs.*
+  # "Open in Argento" starts Argento, the black-and-white editor, over D-Bus.
+  - --talk-name=io.github.enricod.Argento
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm23/bin
