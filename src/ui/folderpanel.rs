@@ -1,4 +1,5 @@
-//! The "Show folders" panel on the right of the grid: the open folder's subfolders as a
+//! The "Show folders" panel on the right of the grid. It navigates the folders: the open
+//! folder's path as breadcrumbs (each parent one click away), then its subfolders as a
 //! filterable list. A single click (or Enter) opens one; Enter in the filter box opens the
 //! first match. The list is virtualized, so hundreds of folders stay smooth.
 
@@ -8,6 +9,8 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
+
+use super::pathbar::breadcrumbs;
 
 /// A folder's label in the list: its own name.
 pub fn folder_label(folder: &Path) -> String {
@@ -45,12 +48,16 @@ pub struct FolderPanel {
     filtered: gtk::FilterListModel,
     search: gtk::SearchEntry,
     count: gtk::Label,
+    crumbs: gtk::Box,
+    crumbs_scroll: gtk::ScrolledWindow,
+    top: gtk::Box,
+    open: Rc<dyn Fn(PathBuf)>,
 }
 
 impl FolderPanel {
     /// `open` is called with the folder the user picked.
     pub fn new(open: impl Fn(PathBuf) + 'static) -> FolderPanel {
-        let open = Rc::new(open);
+        let open: Rc<dyn Fn(PathBuf)> = Rc::new(open);
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let query: Rc<RefCell<String>> = Rc::default();
         let q = query.clone();
@@ -131,7 +138,27 @@ impl FolderPanel {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .build();
+        // The path of the open folder, to go to any of its parents in one click, on one line.
+        // Long paths scroll sideways; the bottom margin inside the scroller leaves room for
+        // the scrollbar below the text, so it never covers the names.
+        let crumbs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        crumbs.set_margin_bottom(14);
+        let crumbs_scroll = gtk::ScrolledWindow::builder()
+            .child(&crumbs)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .hexpand(true)
+            .build();
+
+        // The breadcrumb row, with room at its start for a fixed button (`set_leading`).
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        top.set_margin_start(8);
+        top.set_margin_end(8);
+        top.set_margin_top(8);
+        top.append(&crumbs_scroll);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&top);
         root.append(&search);
         root.append(&count);
         root.append(&scroller);
@@ -142,6 +169,10 @@ impl FolderPanel {
             filtered,
             search,
             count,
+            crumbs,
+            crumbs_scroll,
+            top: top.clone(),
+            open: open.clone(),
         };
 
         let p = panel.clone();
@@ -158,6 +189,57 @@ impl FolderPanel {
         });
         panel.update_count();
         panel
+    }
+
+    /// Shows the open folder's path as breadcrumbs (`None`: no folder open). Every folder
+    /// above the current one is a button that opens it; the current one is not.
+    pub fn set_folder(&self, folder: Option<&Path>) {
+        while let Some(child) = self.crumbs.first_child() {
+            self.crumbs.remove(&child);
+        }
+        let Some(folder) = folder else {
+            return;
+        };
+        let items = breadcrumbs(folder, &glib::home_dir());
+        let last = items.len().saturating_sub(1);
+        for (i, (label, path)) in items.into_iter().enumerate() {
+            // Each crumb carries its own separator, so a line break never leaves a lone "›".
+            let item = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            if i > 0 {
+                let sep = gtk::Label::new(Some("›"));
+                sep.add_css_class("dim-label");
+                sep.set_margin_start(4);
+                sep.set_margin_end(4);
+                item.append(&sep);
+            }
+            if i == last {
+                let current = gtk::Label::new(Some(&label));
+                current.add_css_class("caption-heading");
+                current.set_tooltip_text(Some(&path.to_string_lossy()));
+                item.append(&current);
+            } else {
+                let button = gtk::Button::with_label(&label);
+                button.add_css_class("flat");
+                button.add_css_class("caption");
+                button.set_tooltip_text(Some(&path.to_string_lossy()));
+                let open = self.open.clone();
+                button.connect_clicked(move |_| open(path.clone()));
+                item.append(&button);
+            }
+            self.crumbs.append(&item);
+        }
+        // Once laid out, scroll to the end so the open folder is the visible one.
+        let scroll = self.crumbs_scroll.clone();
+        glib::idle_add_local_once(move || {
+            let adj = scroll.hadjustment();
+            adj.set_value(adj.upper() - adj.page_size());
+        });
+    }
+
+    /// Puts `widget` at the start of the breadcrumb row, where it stays fixed while the path
+    /// scrolls.
+    pub fn set_leading(&self, widget: &impl gtk::prelude::IsA<gtk::Widget>) {
+        self.top.prepend(widget);
     }
 
     /// Replaces the list (after a scan), keeping the current filter.

@@ -61,6 +61,49 @@ pub fn plan(dates: &[Option<NaiveDate>], root: &Path, pattern: OrganizePattern) 
     }
 }
 
+/// One item found under a folder tree: its files (a RAW+JPEG pair stays together) and its
+/// shot date, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub files: Vec<PathBuf>,
+    pub date: Option<NaiveDate>,
+}
+
+/// What reorganizing a whole tree would do.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TreePlan {
+    /// Each item that moves: its files and the folder they go to.
+    pub moves: Vec<(Vec<PathBuf>, PathBuf)>,
+    /// Distinct folders that receive items.
+    pub folders: usize,
+    /// Items already in the folder they would go to: left alone.
+    pub in_place: usize,
+    /// Items without a shot date: left alone.
+    pub undated: usize,
+}
+
+/// The moves that bring every dated item under `candidates` to its folder under `root`.
+/// Items already there are not moves, so a tree organized once is a no-op the second time.
+pub fn plan_tree(candidates: &[Candidate], root: &Path, pattern: OrganizePattern) -> TreePlan {
+    let mut plan = TreePlan::default();
+    let mut folders = HashSet::new();
+    for c in candidates {
+        let Some(date) = c.date else {
+            plan.undated += 1;
+            continue;
+        };
+        let dest = root.join(pattern.subdir(date));
+        if c.files.first().and_then(|f| f.parent()) == Some(dest.as_path()) {
+            plan.in_place += 1;
+            continue;
+        }
+        folders.insert(dest.clone());
+        plan.moves.push((c.files.clone(), dest));
+    }
+    plan.folders = folders.len();
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +173,71 @@ mod tests {
             ]
         );
         assert_eq!((p.folders, p.undated), (2, 1));
+    }
+
+    fn item(dir: &str, name: &str, date: Option<NaiveDate>) -> Candidate {
+        Candidate {
+            files: vec![PathBuf::from(dir).join(name)],
+            date,
+        }
+    }
+
+    #[test]
+    fn tree_plan_moves_only_what_is_not_in_place() {
+        let root = Path::new("/photos");
+        let items = [
+            // Already in place: nothing to do.
+            item("/photos/2026/2026-11-14", "a.jpg", Some(day(2026, 11, 14))),
+            // Misfiled in a subfolder: moves to the dated folder.
+            item("/photos/old/trip", "b.jpg", Some(day(2026, 11, 14))),
+            // Two photos on the same day in different subfolders: one folder.
+            item("/photos/x", "c.jpg", Some(day(2026, 11, 14))),
+            // Undated: stays put.
+            item("/photos/old", "d.jpg", None),
+        ];
+        let plan = plan_tree(&items, root, OrganizePattern::YearThenDay);
+        assert_eq!(plan.in_place, 1);
+        assert_eq!(plan.undated, 1);
+        assert_eq!(plan.folders, 1);
+        assert_eq!(
+            plan.moves,
+            [
+                (
+                    vec![PathBuf::from("/photos/old/trip/b.jpg")],
+                    PathBuf::from("/photos/2026/2026-11-14"),
+                ),
+                (
+                    vec![PathBuf::from("/photos/x/c.jpg")],
+                    PathBuf::from("/photos/2026/2026-11-14"),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_plan_keeps_a_pair_together_and_second_run_is_empty() {
+        let root = Path::new("/photos");
+        let pair = Candidate {
+            files: vec![
+                PathBuf::from("/photos/raw/IMG_1.CR3"),
+                PathBuf::from("/photos/raw/IMG_1.jpg"),
+            ],
+            date: Some(day(2025, 6, 1)),
+        };
+        let plan = plan_tree(&[pair], root, OrganizePattern::YearThenDay);
+        assert_eq!(plan.moves[0].0.len(), 2);
+        assert_eq!(plan.moves[0].1, Path::new("/photos/2025/2025-06-01"));
+
+        // Once organized, the same photos are all in place.
+        let organized = Candidate {
+            files: vec![
+                PathBuf::from("/photos/2025/2025-06-01/IMG_1.CR3"),
+                PathBuf::from("/photos/2025/2025-06-01/IMG_1.jpg"),
+            ],
+            date: Some(day(2025, 6, 1)),
+        };
+        let again = plan_tree(&[organized], root, OrganizePattern::YearThenDay);
+        assert!(again.moves.is_empty());
+        assert_eq!(again.in_place, 1);
     }
 }

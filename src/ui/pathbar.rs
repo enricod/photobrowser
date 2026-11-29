@@ -1,8 +1,6 @@
 //! The bar under the header showing the open folder's path.
 
-use std::cell::RefCell;
-use std::path::{Component, Path};
-use std::rc::Rc;
+use std::path::{Component, Path, PathBuf};
 
 use adw::prelude::*;
 use gtk::glib;
@@ -39,19 +37,6 @@ impl DisplayPath {
     pub fn full(&self) -> String {
         self.join(&self.parts)
     }
-
-    /// The path from longest to shortest: whole, then with ever more folders after the head
-    /// replaced by "…". The last two folders are always kept.
-    pub fn candidates(&self) -> Vec<String> {
-        let mut out = vec![self.full()];
-        let n = self.parts.len();
-        for first_kept in 1..n.saturating_sub(1) {
-            let mut tail = vec!["…".to_owned()];
-            tail.extend_from_slice(&self.parts[first_kept..]);
-            out.push(self.join(&tail));
-        }
-        out
-    }
 }
 
 /// A folder path for display, with the home folder shortened to `~` (e.g. "~/Docs") and
@@ -76,6 +61,35 @@ pub fn display_path(path: &Path, home: &Path) -> DisplayPath {
     } else {
         DisplayPath::new("", names(path))
     }
+}
+
+/// The folder path as breadcrumbs, from the place it starts at: each item is a label and the
+/// folder it opens. The first item is home (`~`), the filesystem root (`/`) or the root of a
+/// network share, labelled as `display_path` shows it; the others are the folders below it.
+/// Empty for a relative path.
+pub fn breadcrumbs(folder: &Path, home: &Path) -> Vec<(String, PathBuf)> {
+    if !folder.is_absolute() {
+        return Vec::new();
+    }
+    let comps: Vec<Component> = folder.components().collect();
+    // Components before the start: the root `/`, then, for a GVFS mount, its four folders
+    // (`run/user/<uid>/gvfs/<mount>`), or, under home, the home folder's own.
+    let start = if gvfs_display_path(folder).is_some() {
+        6
+    } else if home.parent().is_some() && folder.starts_with(home) {
+        home.components().count()
+    } else {
+        1
+    };
+    let mut path: PathBuf = comps[..start].iter().collect();
+    let mut out = vec![(display_path(&path, home).full(), path.clone())];
+    for comp in &comps[start..] {
+        if let Component::Normal(name) = comp {
+            path.push(name);
+            out.push((name.to_string_lossy().into_owned(), path.clone()));
+        }
+    }
+    out
 }
 
 fn names(path: &Path) -> Vec<String> {
@@ -176,38 +190,15 @@ fn unescape(s: &str) -> String {
 #[derive(Clone)]
 pub struct PathBar {
     pub root: gtk::Box,
-    label: gtk::Label,
-    /// Opens the parent folder; insensitive at the root.
-    pub up: gtk::Button,
-    /// "Show folders": the subfolder strip above the grid.
+    /// "Show folders": the folder panel on the right, where the path is navigated.
     pub show_folders: gtk::CheckButton,
     /// "Scanning…" with a spinner, while the folder is being read.
     scanning: gtk::Box,
-    /// The open folder's path, refitted to the label whenever its width changes.
-    shown: Rc<RefCell<Option<DisplayPath>>>,
-    /// Takes the label's place in the layout and reports its width.
-    sizer: gtk::DrawingArea,
 }
 
 impl PathBar {
     pub fn new() -> PathBar {
-        let icon = gtk::Image::from_icon_name("folder-symbolic");
-        icon.add_css_class("dim-label");
-        let label = gtk::Label::builder()
-            .xalign(0.0)
-            // A last resort when even the shortest form doesn't fit.
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .selectable(true)
-            .build();
-        label.add_css_class("caption");
-        label.add_css_class("dim-label");
-        // The label is laid over a drawing area that fills the free width: its `resize`
-        // says how wide the path may be, without the label's own text feeding back into it.
-        let sizer = gtk::DrawingArea::builder().hexpand(true).build();
-        let slot = gtk::Overlay::new();
-        slot.set_child(Some(&sizer));
-        slot.add_overlay(&label);
-        slot.set_measure_overlay(&label, true);
+        // Only the controls are left here: the path is navigated in the folder panel.
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(6)
@@ -217,15 +208,8 @@ impl PathBar {
             .margin_bottom(4)
             .visible(false)
             .build();
-        let up = gtk::Button::builder()
-            .icon_name("go-up-symbolic")
-            .tooltip_text("Open Parent Folder (Alt+↑)")
-            .valign(gtk::Align::Center)
-            .build();
-        up.add_css_class("flat");
-        root.append(&up);
-        root.append(&icon);
-        root.append(&slot);
+        let spacer = gtk::Box::builder().hexpand(true).build();
+        root.append(&spacer);
         let show_folders = gtk::CheckButton::builder()
             .label("Show folders")
             .valign(gtk::Align::Center)
@@ -244,59 +228,16 @@ impl PathBar {
         scanning.append(&scanning_label);
         root.append(&scanning);
         root.append(&show_folders);
-        let bar = PathBar {
+        PathBar {
             root,
-            label,
-            up,
             show_folders,
             scanning,
-            shown: Rc::default(),
-            sizer,
-        };
-        let b = bar.clone();
-        bar.sizer.connect_resize(move |_, _, _| {
-            // Changing the label while it is being allocated would warn: do it right after.
-            let b = b.clone();
-            glib::idle_add_local_once(move || b.fit());
-        });
-        bar
+        }
     }
 
-    /// Shows `folder`, or hides the bar when there is none.
+    /// Shows the bar while a folder is open, hides it otherwise.
     pub fn set_folder(&self, folder: Option<&Path>) {
-        match folder {
-            Some(folder) => {
-                *self.shown.borrow_mut() = Some(display_path(folder, &glib::home_dir()));
-                self.fit();
-                self.label.set_tooltip_text(Some(&folder.to_string_lossy()));
-                self.up.set_sensitive(folder.parent().is_some());
-                self.root.set_visible(true);
-            }
-            None => {
-                *self.shown.borrow_mut() = None;
-                self.label.set_label("");
-                self.label.set_tooltip_text(None);
-                self.root.set_visible(false);
-            }
-        }
-    }
-
-    /// Shows the longest form of the path that fits the available width.
-    fn fit(&self) {
-        let Some(shown) = self.shown.borrow().clone() else {
-            return;
-        };
-        let width = self.sizer.width();
-        let candidates = shown.candidates();
-        let text = candidates
-            .iter()
-            .find(|c| width <= 0 || self.label.create_pango_layout(Some(c)).pixel_size().0 <= width)
-            .or(candidates.last())
-            .cloned()
-            .unwrap_or_default();
-        if self.label.label() != text {
-            self.label.set_label(&text);
-        }
+        self.root.set_visible(folder.is_some());
     }
 }
 
@@ -384,32 +325,59 @@ mod tests {
         }
     }
 
-    #[test]
-    fn candidates_drop_whole_folders_after_the_head() {
-        let d = display_path(
-            Path::new(&format!("{SHARE}/Pictures/photographs/2023/2023-11-22")),
-            Path::new("/home/enrico"),
-        );
-        assert_eq!(
-            d.candidates(),
-            [
-                "smb://nas01.local/enrico-documents/Pictures/photographs/2023/2023-11-22",
-                "smb://nas01.local/…/Pictures/photographs/2023/2023-11-22",
-                "smb://nas01.local/…/photographs/2023/2023-11-22",
-                "smb://nas01.local/…/2023/2023-11-22",
-            ]
-        );
-        let local = display_path(Path::new("/home/enrico/a/b/c"), Path::new("/home/enrico"));
-        assert_eq!(local.candidates(), ["~/a/b/c", "~/…/b/c"]);
-        let root = display_path(Path::new("/a/b/c"), Path::new("/home/enrico"));
-        assert_eq!(root.candidates(), ["/a/b/c", "/…/b/c"]);
+    /// (label, folder) pairs of `breadcrumbs`, for compact assertions.
+    fn crumbs(p: &str) -> Vec<(String, String)> {
+        breadcrumbs(Path::new(p), Path::new("/home/enrico"))
+            .into_iter()
+            .map(|(label, path)| (label, path.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    fn pair(label: &str, path: &str) -> (String, String) {
+        (label.to_owned(), path.to_owned())
     }
 
     #[test]
-    fn short_paths_have_one_candidate() {
-        for p in ["/home/enrico", "/home/enrico/a", "/home/enrico/a/b", "/"] {
-            let d = display_path(Path::new(p), Path::new("/home/enrico"));
-            assert_eq!(d.candidates().len(), 1, "{p}");
-        }
+    fn breadcrumbs_start_at_home_root_or_share() {
+        assert_eq!(
+            crumbs("/home/enrico/Foto/2026/trip-lisbon"),
+            [
+                pair("~", "/home/enrico"),
+                pair("Foto", "/home/enrico/Foto"),
+                pair("2026", "/home/enrico/Foto/2026"),
+                pair("trip-lisbon", "/home/enrico/Foto/2026/trip-lisbon"),
+            ]
+        );
+        assert_eq!(crumbs("/home/enrico"), [pair("~", "/home/enrico")]);
+        assert_eq!(crumbs("/"), [pair("/", "/")]);
+        assert_eq!(
+            crumbs("/srv/photos/x"),
+            [
+                pair("/", "/"),
+                pair("srv", "/srv"),
+                pair("photos", "/srv/photos"),
+                pair("x", "/srv/photos/x"),
+            ]
+        );
+    }
+
+    #[test]
+    fn breadcrumbs_of_a_share_start_at_its_address() {
+        let shown = breadcrumbs(
+            Path::new(&format!("{SHARE}/Pictures/2023")),
+            Path::new("/home/enrico"),
+        );
+        let labels: Vec<&str> = shown.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["smb://nas01.local/enrico-documents", "Pictures", "2023"]
+        );
+        assert_eq!(shown[0].1, PathBuf::from(SHARE));
+        assert_eq!(shown[2].1, PathBuf::from(format!("{SHARE}/Pictures/2023")));
+    }
+
+    #[test]
+    fn breadcrumbs_of_a_relative_path_are_empty() {
+        assert!(breadcrumbs(Path::new("a/b"), Path::new("/home/enrico")).is_empty());
     }
 }

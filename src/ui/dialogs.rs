@@ -100,13 +100,19 @@ pub fn choose_destination(state: &Rc<AppState>, kind: OpKind) {
     dialog.present(Some(&state.widgets().window));
 }
 
-/// "Organize…": sort the selected photos into dated folders under a chosen root.
+const TREE_SUMMARY: &str =
+    "The whole open folder and its subfolders are read when you confirm, before anything moves.";
+
+/// "Organize…": sort the selected photos (or, with "Include subfolders", the whole open
+/// folder tree) into dated folders under a chosen root.
 pub fn organize(state: &Rc<AppState>) {
     let targets = state.rating_targets();
-    if targets.is_empty() {
+    if targets.is_empty() && state.folder().is_none() {
         state.toast("Select one or more images first");
         return;
     }
+    // Without a selection, the whole folder (with subfolders) is what gets organized.
+    let no_selection = targets.is_empty();
     let pattern = OrganizePattern::default();
     let dates = state.shot_dates(&targets);
     let root = std::rc::Rc::new(std::cell::RefCell::new(
@@ -144,30 +150,36 @@ pub fn organize(state: &Rc<AppState>) {
         .model(&gtk::StringList::new(&["Move", "Copy"]))
         .build();
     group.add(&action);
+    let subfolders = adw::SwitchRow::builder()
+        .title("Include subfolders")
+        .subtitle("Organize the whole open folder and its subfolders, not the selection")
+        .active(no_selection)
+        .build();
+    group.add(&subfolders);
 
     let plan = organize::plan(&dates, &root.borrow(), pattern);
     let items = targets.len();
     let dated = items - plan.undated;
-    let mut summary_text = format!(
-        "{dated} item{} → {} folder{}",
-        if dated == 1 { "" } else { "s" },
-        plan.folders,
-        if plan.folders == 1 { "" } else { "s" }
-    );
-    if plan.undated > 0 {
-        summary_text.push_str(&format!(
-            " · {} without a shot date will be skipped",
-            plan.undated
-        ));
-    }
-    if dated == 0 {
-        summary_text = "None of the selected photos has a shot date".into();
-    }
-    let summary = gtk::Label::builder()
-        .label(&summary_text)
-        .wrap(true)
-        .xalign(0.0)
-        .build();
+    let selection_text = if no_selection {
+        "Select photos, or include subfolders to organize the whole folder.".to_string()
+    } else if dated == 0 {
+        "None of the selected photos has a shot date".to_string()
+    } else {
+        let mut text = format!(
+            "{dated} item{} → {} folder{}",
+            if dated == 1 { "" } else { "s" },
+            plan.folders,
+            if plan.folders == 1 { "" } else { "s" }
+        );
+        if plan.undated > 0 {
+            text.push_str(&format!(
+                " · {} without a shot date will be skipped",
+                plan.undated
+            ));
+        }
+        text
+    };
+    let summary = gtk::Label::builder().wrap(true).xalign(0.0).build();
     summary.add_css_class("dim-label");
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -181,7 +193,17 @@ pub fn organize(state: &Rc<AppState>) {
     let cancel = gtk::Button::with_label("Cancel");
     let run = gtk::Button::with_label("Organize");
     run.add_css_class("suggested-action");
-    run.set_sensitive(dated > 0);
+    // The summary and the Organize button follow the "Include subfolders" switch.
+    let (summary_w, run_w) = (summary.downgrade(), run.downgrade());
+    let show = move |tree: bool| {
+        if let (Some(summary), Some(run)) = (summary_w.upgrade(), run_w.upgrade()) {
+            summary.set_label(if tree { TREE_SUMMARY } else { &selection_text });
+            run.set_sensitive(tree || dated > 0);
+        }
+    };
+    show(subfolders.is_active());
+    subfolders.connect_active_notify(move |row| show(row.is_active()));
+
     let header = adw::HeaderBar::builder()
         .show_start_title_buttons(false)
         .show_end_title_buttons(false)
@@ -221,16 +243,26 @@ pub fn organize(state: &Rc<AppState>) {
         );
     });
 
-    let (s, dlg, action) = (state.clone(), dialog.downgrade(), action.downgrade());
+    let (s, dlg, action, subfolders) = (
+        state.clone(),
+        dialog.downgrade(),
+        action.downgrade(),
+        subfolders.downgrade(),
+    );
     run.connect_clicked(move |_| {
         let kind = match action.upgrade().map(|a| a.selected()) {
             Some(1) => OpKind::Copy,
             _ => OpKind::Move,
         };
+        let tree = subfolders.upgrade().is_some_and(|row| row.is_active());
         if let Some(dlg) = dlg.upgrade() {
             dlg.close();
         }
-        s.start_organize(targets.clone(), root.borrow().clone(), kind);
+        if tree {
+            s.start_organize_tree(root.borrow().clone(), kind);
+        } else {
+            s.start_organize(targets.clone(), root.borrow().clone(), kind);
+        }
     });
 
     let toolbar = adw::ToolbarView::new();
