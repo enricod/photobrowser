@@ -31,7 +31,6 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
         .icon_name("folder-open-symbolic")
         .tooltip_text("Open Folder (Ctrl+O)")
         .build();
-    header.pack_start(&open_button);
     let counter = gtk::Label::new(None);
     counter.add_css_class("dim-label");
     counter.add_css_class("numeric");
@@ -88,6 +87,8 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
         let s = s.clone();
         glib::idle_add_local_once(move || s.open_folder(folder));
     });
+    // Open Folder stays at the start of the folder panel's breadcrumb row.
+    folder_panel.set_leading(&open_button);
     // The folder panel sits on the right, under the path bar's "Show folders" box. On a
     // narrow window it overlays the grid instead of squeezing it.
     // Shown over the empty grid until a slow folder (a network share) has been listed.
@@ -156,8 +157,6 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
     path_bar
         .show_folders
         .connect_toggled(move |b| s.set_show_folders(b.is_active()));
-    let s = state.clone();
-    path_bar.up.connect_clicked(move |_| s.open_parent());
     // Dismissing the overlaid panel on a narrow window unticks the box, so the two agree.
     let check = path_bar.show_folders.clone();
     folder_split.connect_show_sidebar_notify(move |split| {
@@ -221,8 +220,8 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
         open_argento,
     ]);
     state.refresh_open_menu();
-    // Move/Copy/Organize act on what M and C act on: the grid selection, or the photo
-    // shown in the viewer. Enabled only when there is one.
+    // Move/Copy act on what M and C act on: the grid selection, or the photo shown in the
+    // viewer. Enabled only when there is one.
     let update_actions = {
         let (s, w) = (state.clone(), window.downgrade());
         move || {
@@ -233,9 +232,11 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
                     action.set_enabled(on);
                 }
             };
-            for name in ["move", "copy", "organize"] {
+            for name in ["move", "copy"] {
                 enable(name, targets > 0);
             }
+            // Organize is always available: with no selection it works on the whole open
+            // folder ("Include subfolders"), which may hold no photos of its own.
             // Another program gets one photo at a time.
             for name in ["open-favourite", "open-with", "open-argento"] {
                 enable(name, targets == 1);

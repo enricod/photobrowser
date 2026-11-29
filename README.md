@@ -101,7 +101,9 @@ separate from a `make install` build.
 Ratings apply to the selection in the grid and to the current image in the full view.
 
 The main menu (top-right of the header bar) has **Move to…**, **Copy to…** and
-**Organize…** (sort the selection into `YYYY/YYYY-MM-DD` folders by shot date),
+**Organize…** (sort the selection into `YYYY/YYYY-MM-DD` folders by shot date; with
+**Include subfolders** the whole open folder tree is sorted, which also reorganizes a folder
+already sorted or with subfolders after a confirmation; folders left empty by a move are removed),
 **Open in ‹favourite›** / **Open With…** (hand the photo, its RAW if it has one, to
 another program such as RawTherapee; "Remember as favourite" makes `E` open it there
 directly — in the Flatpak, the system's chooser and default app are used instead),
