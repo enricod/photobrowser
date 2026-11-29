@@ -48,12 +48,30 @@ fn path_of(obj: &glib::Object) -> Option<PathBuf> {
         .map(|b| b.borrow::<PathBuf>().clone())
 }
 
-/// Gives the row of the selected folder the selected look, and takes it away otherwise.
-fn mark_selected(row: &gtk::Box, selected: bool) {
+/// Gives a row the look of the open folder, and takes it away otherwise.
+fn mark_selected(row: &impl gtk::prelude::IsA<gtk::Widget>, selected: bool) {
     if selected {
         row.add_css_class("pb-tree-selected");
     } else {
         row.remove_css_class("pb-tree-selected");
+    }
+}
+
+/// Marks every visible row of the tree that is `folder`, the open folder, and unmarks the
+/// others. The mark follows the open folder, not GTK's selection, which does not always
+/// show on these rows.
+fn mark_rows(widget: &gtk::Widget, folder: Option<&Path>) {
+    if widget.has_css_class("pb-tree-row") {
+        let open = match (widget.tooltip_text(), folder) {
+            (Some(text), Some(folder)) => Path::new(text.as_str()) == folder,
+            _ => false,
+        };
+        mark_selected(widget, open);
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        mark_rows(&c, folder);
+        child = c.next_sibling();
     }
 }
 
@@ -132,6 +150,7 @@ impl FolderTree {
     pub fn new(open: impl Fn(PathBuf) + 'static, forget: impl Fn(PathBuf) + 'static) -> FolderTree {
         let open: Rc<dyn Fn(PathBuf)> = Rc::new(open);
         let forget: Rc<dyn Fn(PathBuf)> = Rc::new(forget);
+        let shown: Rc<RefCell<Shown>> = Rc::default();
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(|_, item| {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -139,6 +158,7 @@ impl FolderTree {
             };
             let expander = gtk::TreeExpander::new();
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.add_css_class("pb-tree-row");
             row.set_margin_top(3);
             row.set_margin_bottom(3);
             row.append(&gtk::Image::from_icon_name("folder-symbolic"));
@@ -150,11 +170,9 @@ impl FolderTree {
             );
             expander.set_child(Some(&row));
             item.set_child(Some(&expander));
-            // The selected folder stands out: its row is marked whenever selection changes.
-            let marked = row.clone();
-            item.connect_selected_notify(move |item| mark_selected(&marked, item.is_selected()));
         });
-        factory.connect_bind(|_, item| {
+        let bound = shown.clone();
+        factory.connect_bind(move |_, item| {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
                 return;
             };
@@ -173,7 +191,8 @@ impl FolderTree {
             {
                 label.set_label(&folder_label(&path));
                 row.set_tooltip_text(Some(&path.to_string_lossy()));
-                mark_selected(&row, item.is_selected());
+                let open = bound.borrow().folder.as_deref() == Some(path.as_path());
+                mark_selected(&row, open);
             }
         });
 
@@ -195,7 +214,6 @@ impl FolderTree {
             }
         });
         // Right-click on a saved root offers to remove it from the tree.
-        let shown: Rc<RefCell<Shown>> = Rc::default();
         let target: Rc<RefCell<Option<PathBuf>>> = Rc::default();
         let remove = gtk::Button::with_label("Remove from tree");
         remove.add_css_class("flat");
@@ -319,6 +337,7 @@ impl FolderTree {
                 }
             }
         }
+        mark_rows(self.list.upcast_ref(), folder);
     }
 
     /// Rebuilds the tree on `roots`, expanding again the rows that were expanded.
