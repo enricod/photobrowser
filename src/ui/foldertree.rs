@@ -154,7 +154,10 @@ impl FolderTree {
             }
         });
 
-        let list = gtk::ListView::builder().factory(&factory).build();
+        let list = gtk::ListView::builder()
+            .factory(&factory)
+            .single_click_activate(true)
+            .build();
         list.add_css_class("navigation-sidebar");
         let o = open.clone();
         list.connect_activate(move |view, position| {
