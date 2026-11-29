@@ -80,7 +80,7 @@ separate from a `make install` build.
 | Key | Action |
 |---|---|
 | `Ctrl+O` | Open folder |
-| `Alt+↑` | Open the parent folder (also ↑ in the path bar) |
+| `Alt+↑` | Open the parent folder |
 | `1`–`5` / `0` | Set / clear rating |
 | `X` | Toggle reject |
 | `M` / `C` | Move / copy to folder… |
@@ -113,10 +113,10 @@ the black-and-white editor; a RAW is first developed to a 16-bit TIFF beside it,
 **Keyboard Shortcuts**, a **Preferences** dialog for auto-advance after rating
 and the in-memory/disk cache sizes, and **About Photobrowser**.
 
-The bar under the header shows the open folder, with a ↑ button to open its
-parent. Tick **Show folders** there to open a panel on the right listing its
-subfolders: type in its filter box to narrow the list (Enter opens the first
-match), and click a folder to open it.
+The folder tree on the left starts at your home folder. Expand a folder with its
+arrow to see its subfolders, and click a folder to open it; the open folder is
+selected, and its parents are expanded to show it. **Open Folder** sits at the top
+of the tree.
 
 ## Where things are stored
 

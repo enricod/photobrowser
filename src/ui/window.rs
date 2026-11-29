@@ -5,8 +5,7 @@ use adw::prelude::*;
 use gtk::gio;
 use gtk::glib;
 
-use super::folderpanel::FolderPanel;
-use super::pathbar::PathBar;
+use super::foldertree::FolderTree;
 use super::state::{AppState, Widgets};
 use super::viewer::Viewer;
 use super::{dialogs, filterbar, grid, keys, openwith, prefs, style};
@@ -81,16 +80,14 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
 
     let stack = gtk::Stack::new();
     stack.add_named(&empty, Some("empty"));
-    // Opening a folder rebuilds the strip: do it after the activation signal has returned.
+    // Opening a folder rebuilds the grid: do it after the activation signal has returned.
     let s = state.clone();
-    let folder_panel = FolderPanel::new(move |folder| {
+    let folder_tree = FolderTree::new(move |folder| {
         let s = s.clone();
         glib::idle_add_local_once(move || s.open_folder(folder));
     });
-    // Open Folder stays at the start of the folder panel's breadcrumb row.
-    folder_panel.set_leading(&open_button);
-    // The folder panel sits on the right, under the path bar's "Show folders" box. On a
-    // narrow window it overlays the grid instead of squeezing it.
+    // Open Folder stays at the top of the folder tree, in view whatever the folder.
+    folder_tree.set_leading(&open_button);
     // Shown over the empty grid until a slow folder (a network share) has been listed.
     let loading = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -110,28 +107,21 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
     let grid_overlay = gtk::Overlay::new();
     grid_overlay.set_child(Some(&grid_scroller));
     grid_overlay.add_overlay(&loading);
-    let folder_split = adw::OverlaySplitView::builder()
-        .content(&grid_overlay)
-        .sidebar(&folder_panel.root)
-        .sidebar_position(gtk::PackType::End)
-        .min_sidebar_width(200.0)
-        .max_sidebar_width(320.0)
-        .show_sidebar(false)
-        .build();
-    stack.add_named(&folder_split, Some("grid"));
-    let narrow = adw::Breakpoint::new(
-        adw::BreakpointCondition::parse("max-width: 700sp").expect("valid breakpoint"),
-    );
-    narrow.add_setter(&folder_split, "collapsed", Some(&true.to_value()));
-    window.add_breakpoint(narrow);
+    stack.add_named(&grid_overlay, Some("grid"));
     let viewer = Viewer::new(&state);
     stack.add_named(&viewer.root, Some("viewer"));
+    // The folder tree on the left, beside whatever the stack shows.
+    let split = adw::OverlaySplitView::builder()
+        .content(&stack)
+        .sidebar(&folder_tree.root)
+        .min_sidebar_width(200.0)
+        .max_sidebar_width(320.0)
+        .sidebar_width_fraction(0.22)
+        .build();
     let toasts = adw::ToastOverlay::new();
-    toasts.set_child(Some(&stack));
-    let path_bar = PathBar::new();
+    toasts.set_child(Some(&split));
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
-    toolbar.add_top_bar(&path_bar.root);
     toolbar.set_content(Some(&toasts));
     window.set_content(Some(&toolbar));
 
@@ -143,26 +133,9 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
         counter,
         filters,
         viewer,
-        path_bar: path_bar.clone(),
-        folder_panel,
-        folder_split: folder_split.clone(),
+        folder_tree,
         loading,
         file_menu: file_ops.clone(),
-    });
-
-    path_bar
-        .show_folders
-        .set_active(state.config.borrow().show_folders);
-    let s = state.clone();
-    path_bar
-        .show_folders
-        .connect_toggled(move |b| s.set_show_folders(b.is_active()));
-    // Dismissing the overlaid panel on a narrow window unticks the box, so the two agree.
-    let check = path_bar.show_folders.clone();
-    folder_split.connect_show_sidebar_notify(move |split| {
-        if !split.shows_sidebar() && check.is_active() && split.is_collapsed() {
-            check.set_active(false);
-        }
     });
 
     let s = state.clone();
