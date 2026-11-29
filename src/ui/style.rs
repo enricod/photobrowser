@@ -15,7 +15,8 @@ const BASE_CSS: &str = "
 .pb-osd { background: alpha(black, 0.6); color: white; padding: 8px 12px;
           border-radius: 8px; margin: 12px; }
 .pb-viewer { background: black; }
-.pb-tree-selected { background: alpha(@accent_bg_color, 0.3); border-radius: 6px; }
+/* A neutral mid grey behind the thumbnails: it does not shift the colours of the photos. */
+.pb-grid { background-color: #808080; }
 .pb-tree-selected label { font-weight: bold; }
 ";
 
