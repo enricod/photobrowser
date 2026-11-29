@@ -101,6 +101,7 @@ pub fn build(state: &Rc<AppState>) -> gtk::GridView {
         Some(state.selection.clone()),
         Some(thumb_factory(state, false)),
     );
+    grid.add_css_class("pb-grid");
     grid.set_max_columns(64);
     grid.set_enable_rubberband(true);
     let s = state.clone();

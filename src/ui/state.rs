@@ -12,9 +12,9 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use lru::LruCache;
 
-use super::folderpanel::FolderPanel;
+use super::foldertree::FolderTree;
 use super::item_object::ItemObject;
-use super::pathbar::{PathBar, display_dir};
+use super::paths::display_dir;
 use super::viewer::{Viewer, info_text};
 use crate::catalog::diff::diff_items;
 use crate::catalog::rating::{self, RatingChange};
@@ -94,10 +94,8 @@ pub struct Widgets {
     pub counter: gtk::Label,
     pub filters: gtk::Box,
     pub viewer: Rc<Viewer>,
-    pub path_bar: PathBar,
-    pub folder_panel: FolderPanel,
-    /// The grid page: photos, with the folder panel on the right.
-    pub folder_split: adw::OverlaySplitView,
+    /// The folders, on the left of the window.
+    pub folder_tree: FolderTree,
     /// "Loading folder…" over the grid while it is empty and the folder is being read.
     pub loading: gtk::Box,
     /// Main-menu section: Move, Copy, Organize, Open in ‹favourite›, Open With…
@@ -564,10 +562,38 @@ impl AppState {
             gio::Cancellable::NONE,
             move |res| {
                 if let Some(path) = res.ok().and_then(|f| f.path()) {
+                    s.remember_tree_root(path.clone());
                     s.open_folder(path);
                 }
             },
         );
+    }
+
+    /// Most folders the tree keeps as roots besides home.
+    const TREE_ROOTS_KEPT: usize = 8;
+
+    /// Adds a folder the user chose to the tree's roots, remembered across launches. The
+    /// oldest one goes when there are too many.
+    pub fn remember_tree_root(self: &Rc<Self>, folder: PathBuf) {
+        {
+            let mut config = self.config.borrow_mut();
+            config.tree_roots.retain(|r| *r != folder);
+            config.tree_roots.push(folder);
+            let excess = config
+                .tree_roots
+                .len()
+                .saturating_sub(Self::TREE_ROOTS_KEPT);
+            config.tree_roots.drain(..excess);
+        }
+        self.schedule_config_save();
+        self.refresh_folder_panel();
+    }
+
+    /// Removes a folder from the tree's roots, as the user asked.
+    pub fn forget_tree_root(self: &Rc<Self>, folder: PathBuf) {
+        self.config.borrow_mut().tree_roots.retain(|r| *r != folder);
+        self.schedule_config_save();
+        self.refresh_folder_panel();
     }
 
     pub fn open_folder(self: &Rc<Self>, folder: PathBuf) {
@@ -585,10 +611,7 @@ impl AppState {
         self.widgets()
             .window
             .set_title(Some(&format!("{name} — Photobrowser")));
-        self.widgets().path_bar.set_folder(Some(&folder));
-        self.widgets().folder_panel.set_folder(Some(&folder));
         // Subfolders follow with the scan; a filter typed for the previous folder goes.
-        self.widgets().folder_panel.clear_filter();
         self.refresh_folder_panel();
 
         let known = self.index.borrow().load_folder(&folder).unwrap_or_default();
@@ -645,8 +668,6 @@ impl AppState {
         self.reset();
         self.widgets().stack.set_visible_child_name("empty");
         self.widgets().window.set_title(Some("Photobrowser"));
-        self.widgets().path_bar.set_folder(None);
-        self.widgets().folder_panel.set_folder(None);
         self.refresh_folder_panel();
         self.toast(message);
     }
@@ -716,7 +737,7 @@ impl AppState {
     fn set_scan_running(&self, on: bool) {
         self.scan_running.set(on);
         if let Some(w) = self.widgets.get() {
-            w.path_bar.set_scanning(on);
+            w.folder_tree.set_scanning(on);
         }
         self.refresh_loading();
     }
@@ -1092,30 +1113,20 @@ impl AppState {
         self.selection.select_all();
     }
 
-    /// Fills the folder panel with the open folder's subfolders and shows or hides it, per
-    /// the "Show folders" box.
+    /// Brings the folder tree in line with the open folder and its subfolders.
     pub fn refresh_folder_panel(&self) {
-        let w = self.widgets();
-        w.folder_panel.set_folders(&self.subfolders.borrow());
-        w.folder_split
-            .set_show_sidebar(self.config.borrow().show_folders && self.folder().is_some());
+        let folder = self.folder();
+        let saved = self.config.borrow().tree_roots.clone();
+        self.widgets()
+            .folder_tree
+            .update(folder.as_deref(), &self.subfolders.borrow(), &saved);
     }
 
-    /// Opens the parent of the open folder (path bar ↑, Alt+↑).
+    /// Opens the parent of the open folder (Alt+↑).
     pub fn open_parent(self: &Rc<Self>) {
         if let Some(parent) = self.folder().and_then(|f| f.parent().map(PathBuf::from)) {
             self.open_folder(parent);
         }
-    }
-
-    /// The "Show folders" box changed: remember it and show or hide the panel.
-    pub fn set_show_folders(self: &Rc<Self>, on: bool) {
-        if self.config.borrow().show_folders == on {
-            return;
-        }
-        self.config.borrow_mut().show_folders = on;
-        self.schedule_config_save();
-        self.refresh_folder_panel();
     }
 
     /// Remembers (or forgets) the favourite "Open With" program and relabels its menu entry.

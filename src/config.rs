@@ -12,14 +12,26 @@ pub struct Config {
     pub full_cache_items: usize,
     pub disk_cache_mb: u64,
     pub thumb_display_size: i32,
-    /// Show the open folder's subfolders above the grid.
-    pub show_folders: bool,
     /// Desktop ID of the favourite "Open With" program (native builds; `E`).
     pub open_with_app: Option<String>,
     /// Left out when saving if it is not valid UTF-8 (TOML strings must be), so it cannot
     /// make every save fail.
     #[serde(serialize_with = "utf8_path_or_none")]
     pub last_folder: Option<PathBuf>,
+    /// Folders added to the folder tree as roots, in the order they were added. Same
+    /// rule as `last_folder` for paths that are not valid UTF-8.
+    #[serde(serialize_with = "utf8_paths")]
+    pub tree_roots: Vec<PathBuf>,
+}
+
+fn utf8_paths<S: Serializer>(paths: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let utf8: Vec<&str> = paths.iter().filter_map(|p| p.to_str()).collect();
+    let mut seq = s.serialize_seq(Some(utf8.len()))?;
+    for path in utf8 {
+        seq.serialize_element(path)?;
+    }
+    seq.end()
 }
 
 fn utf8_path_or_none<S: Serializer>(path: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
@@ -37,9 +49,9 @@ impl Default for Config {
             full_cache_items: 6,
             disk_cache_mb: 2048,
             thumb_display_size: 192,
-            show_folders: false,
             open_with_app: None,
             last_folder: None,
+            tree_roots: Vec::new(),
         }
     }
 }
@@ -278,20 +290,6 @@ mod tests {
     }
 
     #[test]
-    fn show_folders_roundtrips_and_defaults_to_off() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        fs::write(&path, "auto_advance = true\n").unwrap();
-        assert!(!Config::load_from(&path).show_folders, "older configs: off");
-        let cfg = Config {
-            show_folders: true,
-            ..Default::default()
-        };
-        cfg.save_to(&path).unwrap();
-        assert!(Config::load_from(&path).show_folders);
-    }
-
-    #[test]
     fn favourite_program_roundtrips_and_defaults_to_none() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -313,5 +311,22 @@ mod tests {
         let cfg = Config::load_from(&path);
         assert!(cfg.auto_advance);
         assert_eq!(cfg.thumb_cache_items, 300);
+    }
+
+    #[test]
+    fn tree_roots_roundtrip_and_skip_non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', b'x', 0xff]));
+        let cfg = Config {
+            tree_roots: vec![PathBuf::from("/srv/photos"), bad],
+            ..Default::default()
+        };
+        cfg.save_to(&path).unwrap();
+        assert_eq!(
+            Config::load_from(&path).tree_roots,
+            [PathBuf::from("/srv/photos")]
+        );
     }
 }
