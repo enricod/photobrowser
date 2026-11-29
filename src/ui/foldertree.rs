@@ -48,6 +48,15 @@ fn path_of(obj: &glib::Object) -> Option<PathBuf> {
         .map(|b| b.borrow::<PathBuf>().clone())
 }
 
+/// Gives the row of the selected folder the selected look, and takes it away otherwise.
+fn mark_selected(row: &gtk::Box, selected: bool) {
+    if selected {
+        row.add_css_class("pb-tree-selected");
+    } else {
+        row.remove_css_class("pb-tree-selected");
+    }
+}
+
 fn folder_store(paths: &[PathBuf]) -> gio::ListStore {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     let objects: Vec<glib::BoxedAnyObject> = paths
@@ -58,11 +67,18 @@ fn folder_store(paths: &[PathBuf]) -> gio::ListStore {
     store
 }
 
-/// The roots of the tree: home, and the open folder too when it lies outside home.
-fn roots_for(folder: Option<&Path>, home: &Path) -> Vec<PathBuf> {
+/// The roots of the tree: home, then the folders the user added (those that still exist),
+/// then the open folder when it lies outside home and is not already one of them.
+fn roots_for(folder: Option<&Path>, home: &Path, saved: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots = vec![home.to_path_buf()];
+    for path in saved {
+        if path.is_dir() && !roots.contains(path) {
+            roots.push(path.clone());
+        }
+    }
     if let Some(folder) = folder
         && !folder.starts_with(home)
+        && !roots.iter().any(|r| r == folder)
     {
         roots.push(folder.to_path_buf());
     }
@@ -91,11 +107,12 @@ fn ancestors_below_root(root: &Path, folder: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// What the tree last showed: the open folder and its subfolders.
+/// What the tree last showed: the open folder, its subfolders and the saved roots.
 #[derive(Default, PartialEq)]
 struct Shown {
     folder: Option<PathBuf>,
     subfolders: Vec<PathBuf>,
+    saved: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -111,8 +128,10 @@ pub struct FolderTree {
 
 impl FolderTree {
     /// `open` is called with the folder the user picks.
-    pub fn new(open: impl Fn(PathBuf) + 'static) -> FolderTree {
+    /// `forget` is called with a saved root the user asks to remove.
+    pub fn new(open: impl Fn(PathBuf) + 'static, forget: impl Fn(PathBuf) + 'static) -> FolderTree {
         let open: Rc<dyn Fn(PathBuf)> = Rc::new(open);
+        let forget: Rc<dyn Fn(PathBuf)> = Rc::new(forget);
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(|_, item| {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -131,6 +150,9 @@ impl FolderTree {
             );
             expander.set_child(Some(&row));
             item.set_child(Some(&expander));
+            // The selected folder stands out: its row is marked whenever selection changes.
+            let marked = row.clone();
+            item.connect_selected_notify(move |item| mark_selected(&marked, item.is_selected()));
         });
         factory.connect_bind(|_, item| {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -151,6 +173,7 @@ impl FolderTree {
             {
                 label.set_label(&folder_label(&path));
                 row.set_tooltip_text(Some(&path.to_string_lossy()));
+                mark_selected(&row, item.is_selected());
             }
         });
 
@@ -171,6 +194,51 @@ impl FolderTree {
                 o(path);
             }
         });
+        // Right-click on a saved root offers to remove it from the tree.
+        let shown: Rc<RefCell<Shown>> = Rc::default();
+        let target: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+        let remove = gtk::Button::with_label("Remove from tree");
+        remove.add_css_class("flat");
+        let menu = gtk::Popover::new();
+        menu.set_child(Some(&remove));
+        menu.set_parent(&list);
+        {
+            let (menu, target, forget) = (menu.clone(), target.clone(), forget.clone());
+            remove.connect_clicked(move |_| {
+                menu.popdown();
+                if let Some(path) = target.borrow_mut().take() {
+                    forget(path);
+                }
+            });
+        }
+        let click = gtk::GestureClick::builder().button(3).build();
+        {
+            let (list_w, shown, target, menu) =
+                (list.clone(), shown.clone(), target.clone(), menu.clone());
+            click.connect_pressed(move |_, _, x, y| {
+                let Some(mut widget) = list_w.pick(x, y, gtk::PickFlags::DEFAULT) else {
+                    return;
+                };
+                // The row's box carries its folder as its tooltip.
+                let path = loop {
+                    if let Some(text) = widget.tooltip_text() {
+                        break Some(PathBuf::from(text.as_str()));
+                    }
+                    match widget.parent() {
+                        Some(parent) => widget = parent,
+                        None => break None,
+                    }
+                };
+                let Some(path) = path.filter(|p| shown.borrow().saved.contains(p)) else {
+                    return;
+                };
+                *target.borrow_mut() = Some(path);
+                menu.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                menu.popup();
+            });
+        }
+        list.add_controller(click);
+
         let scroller = gtk::ScrolledWindow::builder()
             .child(&list)
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -210,9 +278,9 @@ impl FolderTree {
             list,
             home: home.clone(),
             roots: Rc::new(RefCell::new(Vec::new())),
-            shown: Rc::default(),
+            shown,
         };
-        tree.set_roots(roots_for(None, &home));
+        tree.set_roots(roots_for(None, &home, &[]));
         tree
     }
 
@@ -225,17 +293,18 @@ impl FolderTree {
         self.scanning.set_visible(on);
     }
 
-    /// Brings the tree in line with the open folder and its subfolders. The tree is rebuilt
-    /// only when one of them changed, keeping the rows the user expanded.
-    pub fn update(&self, folder: Option<&Path>, subfolders: &[PathBuf]) {
+    /// Brings the tree in line with the open folder, its subfolders and the saved roots. The
+    /// tree is rebuilt only when one of them changed, keeping the rows the user expanded.
+    pub fn update(&self, folder: Option<&Path>, subfolders: &[PathBuf], saved: &[PathBuf]) {
         let next = Shown {
             folder: folder.map(Path::to_path_buf),
             subfolders: subfolders.to_vec(),
+            saved: saved.to_vec(),
         };
         if *self.shown.borrow() == next {
             return;
         }
-        let roots = roots_for(folder, &self.home);
+        let roots = roots_for(folder, &self.home, saved);
         let rebuild =
             *self.roots.borrow() != roots || self.shown.borrow().subfolders != next.subfolders;
         *self.shown.borrow_mut() = next;
@@ -366,10 +435,13 @@ mod tests {
     #[test]
     fn a_folder_outside_home_gets_a_root_of_its_own() {
         let home = Path::new("/h");
-        assert_eq!(roots_for(None, home), paths(&["/h"]));
-        assert_eq!(roots_for(Some(Path::new("/h/x")), home), paths(&["/h"]));
+        assert_eq!(roots_for(None, home, &[]), paths(&["/h"]));
         assert_eq!(
-            roots_for(Some(Path::new("/srv/p")), home),
+            roots_for(Some(Path::new("/h/x")), home, &[]),
+            paths(&["/h"])
+        );
+        assert_eq!(
+            roots_for(Some(Path::new("/srv/p")), home, &[]),
             paths(&["/h", "/srv/p"])
         );
     }

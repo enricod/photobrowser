@@ -82,10 +82,14 @@ pub fn build(app: &adw::Application, start_folder: Option<PathBuf>) {
     stack.add_named(&empty, Some("empty"));
     // Opening a folder rebuilds the grid: do it after the activation signal has returned.
     let s = state.clone();
-    let folder_tree = FolderTree::new(move |folder| {
-        let s = s.clone();
-        glib::idle_add_local_once(move || s.open_folder(folder));
-    });
+    let forget = state.clone();
+    let folder_tree = FolderTree::new(
+        move |folder| {
+            let s = s.clone();
+            glib::idle_add_local_once(move || s.open_folder(folder));
+        },
+        move |folder| forget.forget_tree_root(folder),
+    );
     // Open Folder stays at the top of the folder tree, in view whatever the folder.
     folder_tree.set_leading(&open_button);
     // Shown over the empty grid until a slow folder (a network share) has been listed.

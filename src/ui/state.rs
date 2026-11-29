@@ -562,10 +562,38 @@ impl AppState {
             gio::Cancellable::NONE,
             move |res| {
                 if let Some(path) = res.ok().and_then(|f| f.path()) {
+                    s.remember_tree_root(path.clone());
                     s.open_folder(path);
                 }
             },
         );
+    }
+
+    /// Most folders the tree keeps as roots besides home.
+    const TREE_ROOTS_KEPT: usize = 8;
+
+    /// Adds a folder the user chose to the tree's roots, remembered across launches. The
+    /// oldest one goes when there are too many.
+    pub fn remember_tree_root(self: &Rc<Self>, folder: PathBuf) {
+        {
+            let mut config = self.config.borrow_mut();
+            config.tree_roots.retain(|r| *r != folder);
+            config.tree_roots.push(folder);
+            let excess = config
+                .tree_roots
+                .len()
+                .saturating_sub(Self::TREE_ROOTS_KEPT);
+            config.tree_roots.drain(..excess);
+        }
+        self.schedule_config_save();
+        self.refresh_folder_panel();
+    }
+
+    /// Removes a folder from the tree's roots, as the user asked.
+    pub fn forget_tree_root(self: &Rc<Self>, folder: PathBuf) {
+        self.config.borrow_mut().tree_roots.retain(|r| *r != folder);
+        self.schedule_config_save();
+        self.refresh_folder_panel();
     }
 
     pub fn open_folder(self: &Rc<Self>, folder: PathBuf) {
@@ -1088,9 +1116,10 @@ impl AppState {
     /// Brings the folder tree in line with the open folder and its subfolders.
     pub fn refresh_folder_panel(&self) {
         let folder = self.folder();
+        let saved = self.config.borrow().tree_roots.clone();
         self.widgets()
             .folder_tree
-            .update(folder.as_deref(), &self.subfolders.borrow());
+            .update(folder.as_deref(), &self.subfolders.borrow(), &saved);
     }
 
     /// Opens the parent of the open folder (Alt+↑).
