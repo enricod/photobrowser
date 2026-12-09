@@ -65,6 +65,11 @@ pub struct Viewer {
     /// At 100%, the point of the image (fractions of its size) kept in the middle of the
     /// view while the image is laid out, until the user moves it.
     focus: Cell<Option<(f64, f64)>>,
+    /// A centring waits for the layout to finish.
+    centre_queued: Cell<bool>,
+    /// A zoom to 100% waiting for its full-resolution image, with its point: the view stays
+    /// fitted until then, so that it changes once.
+    waiting: Cell<Option<(f64, f64)>>,
 }
 
 impl Viewer {
@@ -127,6 +132,8 @@ impl Viewer {
             current: RefCell::new(None),
             drag_origin: Cell::new((0.0, 0.0)),
             focus: Cell::new(None),
+            centre_queued: Cell::new(false),
+            waiting: Cell::new(None),
         });
 
         let click = gtk::GestureClick::new();
@@ -179,12 +186,22 @@ impl Viewer {
 
         // The image's size at 100% is known only once it is laid out, and changes again
         // when the full-resolution image replaces the preview: centre the point each time.
+        // The sizes change while GTK lays the image out, and a scroll set then is not drawn:
+        // scroll once the layout is over.
         for adjustment in [viewer.scroller.hadjustment(), viewer.scroller.vadjustment()] {
             let v = Rc::downgrade(&viewer);
             adjustment.connect_changed(move |_| {
-                if let Some(v) = v.upgrade() {
-                    v.centre_on_focus();
+                let Some(viewer) = v.upgrade() else { return };
+                if viewer.focus.get().is_none() || viewer.centre_queued.replace(true) {
+                    return;
                 }
+                let v = v.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(v) = v.upgrade() {
+                        v.centre_queued.set(false);
+                        v.centre_on_focus();
+                    }
+                });
             });
         }
 
@@ -204,7 +221,7 @@ impl Viewer {
     /// Shows `obj` at fit-to-window; the caller supplies the first texture.
     pub fn set_current(&self, obj: &ItemObject, info: &str) {
         *self.current.borrow_mut() = Some(obj.clone());
-        self.set_zoom(Zoom::Fit, (0.5, 0.5));
+        self.show_fit();
         self.picture.set_paintable(None::<&gdk::Paintable>);
         self.info.set_label(info);
     }
@@ -217,18 +234,54 @@ impl Viewer {
         self.zoom.get()
     }
 
-    /// Zooms to `zoom`; at 100%, with the image's point `focus` (fractions of its size) in
-    /// the middle of the view.
-    pub fn set_zoom(&self, zoom: Zoom, focus: (f64, f64)) {
-        self.zoom.set(zoom);
-        self.focus.set((zoom == Zoom::Actual).then_some(focus));
-        let (policy, shrink) = match zoom {
-            Zoom::Fit => (gtk::PolicyType::Never, true),
-            Zoom::Actual => (gtk::PolicyType::Automatic, false),
-        };
-        self.scroller.set_policy(policy, policy);
-        self.picture.set_can_shrink(shrink);
-        self.centre_on_focus();
+    /// Fits the image to the window; a zoom waiting for its image is dropped. The caller
+    /// supplies the fitted texture.
+    pub fn show_fit(&self) {
+        self.waiting.set(None);
+        self.focus.set(None);
+        self.zoom.set(Zoom::Fit);
+        self.scroller
+            .set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+        self.picture.set_can_shrink(true);
+    }
+
+    /// Shows `texture` at 100%, with the image's point `focus` (fractions of its size) in
+    /// the middle of the view from the first frame drawn.
+    pub fn show_actual(&self, texture: &gdk::Texture, focus: (f64, f64)) {
+        self.waiting.set(None);
+        self.focus.set(Some(focus));
+        self.zoom.set(Zoom::Actual);
+        self.scroller
+            .set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        self.picture.set_can_shrink(false);
+        self.picture.set_paintable(Some(texture));
+        // The image's size at 100% is the texture's: scroll now, before GTK lays it out,
+        // rather than after a frame drawn in the old place. The viewport keeps the value.
+        let (width, height) = (self.scroller.width() as f64, self.scroller.height() as f64);
+        for (adjustment, fraction, content, page) in [
+            (self.scroller.hadjustment(), focus.0, texture.width() as f64, width),
+            (self.scroller.vadjustment(), focus.1, texture.height() as f64, height),
+        ] {
+            let upper = content.max(page);
+            adjustment.configure(
+                centred_value(fraction, upper, page),
+                0.0,
+                upper,
+                page * 0.1,
+                page * 0.9,
+                page,
+            );
+        }
+    }
+
+    /// Asks for 100% once the full-resolution image arrives (see `take_waiting`).
+    pub fn wait_for_actual(&self, focus: (f64, f64)) {
+        self.waiting.set(Some(focus));
+    }
+
+    /// The point of a zoom waiting for its image, which it no longer waits for.
+    pub fn take_waiting(&self) -> Option<(f64, f64)> {
+        self.waiting.take()
     }
 
     /// The point of the image under `(x, y)` in the viewer, as `set_zoom` takes it.

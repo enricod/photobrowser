@@ -1345,19 +1345,29 @@ impl AppState {
     }
 
     /// Switches between fit and 100%; at 100%, `focus` (fractions of the image's size) is
-    /// put in the middle of the view.
+    /// put in the middle of the view. The switch to 100% waits for the full-resolution image,
+    /// so the view changes once; toggling while it waits calls the zoom off.
     pub fn toggle_zoom(self: &Rc<Self>, focus: (f64, f64)) {
         let viewer = self.widgets().viewer.clone();
         let Some(obj) = viewer.current() else { return };
-        let zoom = match viewer.zoom() {
-            Zoom::Fit => Zoom::Actual,
-            Zoom::Actual => Zoom::Fit,
-        };
-        viewer.set_zoom(zoom, focus);
-        let cached = self.cached_full(obj.id(), zoom);
-        match cached {
-            Some(texture) => viewer.set_texture(&texture),
-            None => self.request_full(&obj, zoom, Priority::Current),
+        if viewer.take_waiting().is_some() {
+            return;
+        }
+        match viewer.zoom() {
+            Zoom::Fit => match self.cached_full(obj.id(), Zoom::Actual) {
+                Some(texture) => viewer.show_actual(&texture, focus),
+                None => {
+                    viewer.wait_for_actual(focus);
+                    self.request_full(&obj, Zoom::Actual, Priority::Current);
+                }
+            },
+            Zoom::Actual => {
+                viewer.show_fit();
+                match self.cached_full(obj.id(), Zoom::Fit) {
+                    Some(texture) => viewer.set_texture(&texture),
+                    None => self.request_full(&obj, Zoom::Fit, Priority::Current),
+                }
+            }
         }
     }
 
@@ -1446,11 +1456,22 @@ impl AppState {
             Ok(img) => {
                 let texture = texture_from(img);
                 self.cache_for(zoom).borrow_mut().push(id, texture.clone());
-                if is_current && viewer.zoom() == zoom {
+                // A zoom to 100% waiting for this image happens now.
+                let waiting = (is_current && zoom == Zoom::Actual)
+                    .then(|| viewer.take_waiting())
+                    .flatten();
+                if let Some(focus) = waiting {
+                    viewer.show_actual(&texture, focus);
+                } else if is_current && viewer.zoom() == zoom {
                     viewer.set_texture(&texture);
                 }
             }
-            Err(e) if is_current => self.toast(&format!("Couldn't open image: {e}")),
+            Err(e) if is_current => {
+                if zoom == Zoom::Actual {
+                    viewer.take_waiting();
+                }
+                self.toast(&format!("Couldn't open image: {e}"));
+            }
             Err(_) => {}
         }
     }
