@@ -51,7 +51,9 @@ pub fn thumb_factory(state: &Rc<AppState>, compact: bool) -> gtk::SignalListItem
 
         let stars = gtk::Label::new(None);
         stars.add_css_class("pb-stars");
-        stars.set_visible(!compact);
+        if compact {
+            stars.add_css_class("pb-strip-stars");
+        }
 
         let cell = gtk::Box::new(gtk::Orientation::Vertical, 2);
         cell.add_css_class("pb-cell");
@@ -74,10 +76,8 @@ pub fn thumb_factory(state: &Rc<AppState>, compact: bool) -> gtk::SignalListItem
             .bind(&reject, "visible", gtk::Widget::NONE);
         item.chain_property::<ItemObject>("name")
             .bind(&cell, "tooltip-text", gtk::Widget::NONE);
-        if !compact {
-            item.chain_property::<ItemObject>("stars")
-                .bind(&stars, "label", gtk::Widget::NONE);
-        }
+        item.chain_property::<ItemObject>("stars")
+            .bind(&stars, "label", gtk::Widget::NONE);
         li.set_child(Some(&cell));
     });
 
@@ -101,6 +101,7 @@ pub fn build(state: &Rc<AppState>) -> gtk::GridView {
         Some(state.selection.clone()),
         Some(thumb_factory(state, false)),
     );
+    grid.add_css_class("pb-grid");
     grid.set_max_columns(64);
     grid.set_enable_rubberband(true);
     let s = state.clone();

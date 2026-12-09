@@ -88,7 +88,7 @@ pub fn handle(state: &Rc<AppState>, key: gdk::Key, mods: gdk::ModifierType) -> g
             gdk::Key::Right | gdk::Key::Down | gdk::Key::space => state.step(1),
             gdk::Key::Left | gdk::Key::Up | gdk::Key::BackSpace => state.step(-1),
             _ => match ch {
-                Some('z') => state.toggle_zoom(),
+                Some('z') => state.toggle_zoom((0.5, 0.5)),
                 Some('i') => state.toggle_info(),
                 Some('f') => state.widgets().viewer.toggle_strip(),
                 _ => return handle_common(state, ctrl, shift, ch),
