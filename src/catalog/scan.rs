@@ -72,9 +72,68 @@ pub fn list_media_files(folder: &Path) -> io::Result<Listing> {
     Ok(out)
 }
 
+/// Every supported file under `root`, subfolders included. Hidden folders and symlinked
+/// folders are skipped, so a link cannot lead back into the tree. An unreadable subfolder is
+/// reported and skipped; an unreadable `root` is an error.
+pub fn list_media_tree(root: &Path) -> io::Result<Vec<MediaFile>> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut is_root = true;
+    while let Some(dir) = pending.pop() {
+        let listing = match list_media_files(&dir) {
+            Ok(listing) => listing,
+            Err(e) if is_root => return Err(e),
+            Err(e) => {
+                eprintln!("scan of {}: {e}", dir.display());
+                continue;
+            }
+        };
+        is_root = false;
+        files.extend(listing.files);
+        for sub in listing.folders {
+            let is_link = fs::symlink_metadata(&sub).is_ok_and(|m| m.file_type().is_symlink());
+            if !is_link {
+                pending.push(sub);
+            }
+        }
+    }
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_lists_subfolders_but_not_hidden_or_linked_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("2026/trip/deep")).unwrap();
+        fs::create_dir(root.join(".cache")).unwrap();
+        fs::write(root.join("top.jpg"), b"x").unwrap();
+        fs::write(root.join("2026/trip/deep/a.CR3"), b"x").unwrap();
+        fs::write(root.join(".cache/b.jpg"), b"x").unwrap();
+        // A link back to the root must not make the walk loop.
+        std::os::unix::fs::symlink(root, root.join("2026/loop")).unwrap();
+        let mut names: Vec<_> = list_media_tree(root)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.path.strip_prefix(root).unwrap().to_path_buf())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                PathBuf::from("2026/trip/deep/a.CR3"),
+                PathBuf::from("top.jpg")
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_missing_root_is_error() {
+        assert!(list_media_tree(Path::new("/definitely/not/here")).is_err());
+    }
 
     #[test]
     fn lists_only_supported_visible_files() {

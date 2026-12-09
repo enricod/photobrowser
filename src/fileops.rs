@@ -249,6 +249,30 @@ pub fn transfer_item_creating_dest(
     outcome
 }
 
+/// Removes the folders under `root` that are empty, deepest first. `root` itself stays, and so
+/// do hidden folders and symlinks (not followed). Returns how many folders were removed.
+pub fn remove_empty_subdirs(root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if entry.file_name().as_bytes().first() == Some(&b'.') {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        removed += remove_empty_subdirs(&path);
+        // Fails, harmlessly, when the folder still holds something.
+        if fs::remove_dir(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// `dir` and those of its ancestors that do not exist yet, deepest first.
 fn missing_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut missing = Vec::new();
@@ -860,5 +884,27 @@ mod tests {
         // Should report the pair as incomplete
         assert_eq!(incomplete.len(), 1);
         assert_eq!(incomplete[0], (src, dst));
+    }
+
+    #[test]
+    fn removes_only_empty_subfolders_deepest_first() {
+        let f = fixture();
+        let root = f.src.join("root");
+        fs::create_dir_all(root.join("a/b/c")).unwrap(); // all empty
+        fs::create_dir_all(root.join("keep/inner")).unwrap();
+        write(&root.join("keep/photo.jpg"), "x");
+        fs::create_dir(root.join(".hidden")).unwrap();
+        fs::create_dir(root.join("2026")).unwrap();
+        write(&root.join("top.jpg"), "x");
+
+        // a/b/c, a/b, a, keep/inner, 2026
+        assert_eq!(remove_empty_subdirs(&root), 5);
+        assert!(root.is_dir());
+        assert!(!root.join("a").exists());
+        assert!(!root.join("keep/inner").exists());
+        assert!(root.join("keep/photo.jpg").exists()); // a non-empty folder stays
+        assert!(root.join(".hidden").is_dir());
+        assert!(!root.join("2026").exists());
+        assert!(root.join("top.jpg").exists());
     }
 }

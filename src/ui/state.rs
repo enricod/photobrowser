@@ -207,6 +207,8 @@ pub struct BatchInfo {
     pub target: PathBuf,
     pub organize: bool,
     pub undated: usize,
+    /// After a move, the empty folders under this one are removed (reorganizing a tree).
+    pub prune_empty_in: Option<PathBuf>,
 }
 
 impl BatchInfo {
@@ -274,6 +276,19 @@ impl InFlight {
     fn contains_any<'a>(&self, mut files: impl Iterator<Item = &'a std::path::Path>) -> bool {
         files.any(|f| self.by_id.values().flatten().any(|p| p == f))
     }
+}
+
+/// Every photo under `folder` (subfolders included) as an organize candidate: its files and
+/// shot date. Runs on a worker thread, so it reads EXIF from the files, not from the index.
+fn read_tree(folder: &std::path::Path) -> std::io::Result<Vec<organize::Candidate>> {
+    let files = crate::catalog::scan::list_media_tree(folder)?;
+    Ok(crate::catalog::pairing::group_into_items(files)
+        .into_iter()
+        .map(|item| organize::Candidate {
+            files: item.files.iter().map(|f| f.path.clone()).collect(),
+            date: organize::shot_date(item.files.iter().map(|f| exif::capture_time(&f.path))),
+        })
+        .collect())
 }
 
 /// The batch job for `obj`'s files going into `dest`.
@@ -571,6 +586,7 @@ impl AppState {
             .window
             .set_title(Some(&format!("{name} — Photobrowser")));
         self.widgets().path_bar.set_folder(Some(&folder));
+        self.widgets().folder_panel.set_folder(Some(&folder));
         // Subfolders follow with the scan; a filter typed for the previous folder goes.
         self.widgets().folder_panel.clear_filter();
         self.refresh_folder_panel();
@@ -630,6 +646,7 @@ impl AppState {
         self.widgets().stack.set_visible_child_name("empty");
         self.widgets().window.set_title(Some("Photobrowser"));
         self.widgets().path_bar.set_folder(None);
+        self.widgets().folder_panel.set_folder(None);
         self.refresh_folder_panel();
         self.toast(message);
     }
@@ -1684,6 +1701,7 @@ impl AppState {
             target: dest,
             organize: false,
             undated: 0,
+            prune_empty_in: None,
         };
         self.start_jobs(jobs, batch);
     }
@@ -1710,8 +1728,107 @@ impl AppState {
             target: root,
             organize: true,
             undated: plan.undated,
+            prune_empty_in: None,
         };
         self.start_jobs(jobs, batch);
+    }
+
+    /// Reorganizes the whole open folder, subfolders included, into dated folders under `root`
+    /// (which may be the folder itself). The tree is read on a worker thread, and the user
+    /// confirms the counts before anything moves.
+    pub fn start_organize_tree(self: &Rc<Self>, root: PathBuf, kind: OpKind) {
+        let Some(source) = self.folder() else {
+            self.toast("No folder is open");
+            return;
+        };
+        let s = self.clone();
+        glib::spawn_future_local(async move {
+            let read_from = source.clone();
+            let candidates = match gio::spawn_blocking(move || read_tree(&read_from)).await {
+                Ok(Ok(candidates)) => candidates,
+                Ok(Err(e)) => {
+                    s.toast(&format!("Couldn't read {}: {e}", source.display()));
+                    return;
+                }
+                Err(_) => {
+                    s.toast("Couldn't read the folder: the reader crashed");
+                    return;
+                }
+            };
+            // Photos already in a running move or copy are left alone.
+            let moving = s.transferring_paths();
+            let candidates: Vec<organize::Candidate> = candidates
+                .into_iter()
+                .filter(|c| c.files.iter().all(|f| !moving.contains(f)))
+                .collect();
+            let plan = organize::plan_tree(&candidates, &root, OrganizePattern::default());
+            s.confirm_tree(plan, source, root, kind);
+        });
+    }
+
+    /// Says what the tree reorganization would do, and starts it only if the user agrees.
+    fn confirm_tree(
+        self: &Rc<Self>,
+        plan: organize::TreePlan,
+        source: PathBuf,
+        root: PathBuf,
+        kind: OpKind,
+    ) {
+        if plan.moves.is_empty() {
+            self.toast(&format!(
+                "Nothing to organize: {} already in place, {} without a shot date",
+                plan.in_place, plan.undated
+            ));
+            return;
+        }
+        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        let mut body = format!(
+            "{} in {} under “{}”. {} already in place and {} without a shot date stay where they are.",
+            plural(plan.moves.len(), "item"),
+            plural(plan.folders, "folder"),
+            root.display(),
+            plan.in_place,
+            plan.undated,
+        );
+        let heading = match kind {
+            OpKind::Move => "Reorganize Folder?",
+            OpKind::Copy => "Copy Into Dated Folders?",
+        };
+        if kind == OpKind::Move {
+            body.push_str(&format!(
+                " Folders left empty in “{}” will be removed.",
+                source.display()
+            ));
+        }
+        let dialog = adw::AlertDialog::new(Some(heading), Some(&body));
+        dialog.add_responses(&[("cancel", "_Cancel"), ("organize", "_Organize")]);
+        dialog.set_response_appearance("organize", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("organize"));
+        dialog.set_close_response("cancel");
+        let s = self.clone();
+        dialog.connect_response(None, move |_, response| {
+            if response != "organize" {
+                return;
+            }
+            let jobs: Vec<TransferJob> = plan
+                .moves
+                .iter()
+                .map(|(sources, dest)| TransferJob {
+                    id: s.alloc_id(),
+                    sources: sources.clone(),
+                    dest: dest.clone(),
+                })
+                .collect();
+            let batch = BatchInfo {
+                kind,
+                target: root.clone(),
+                organize: true,
+                undated: plan.undated,
+                prune_empty_in: (kind == OpKind::Move).then(|| source.clone()),
+            };
+            s.start_jobs(jobs, batch);
+        });
+        dialog.present(Some(&self.widgets().window));
     }
 
     /// Each item's shot date (see `organize::shot_date`), from the index.
@@ -1867,6 +1984,7 @@ impl AppState {
         }
         self.toast(&batch.started_text(jobs.len()));
         let kind = batch.kind;
+        let prune = batch.prune_empty_in.clone();
         let tx = self.tx.clone();
         std::thread::Builder::new()
             .name("pb-fileops".into())
@@ -1911,6 +2029,9 @@ impl AppState {
                         kind,
                         outcome,
                     });
+                }
+                if let Some(folder) = prune {
+                    fileops::remove_empty_subdirs(&folder);
                 }
                 let _ = tx.send_blocking(Msg::TransfersFinished {
                     batch,
@@ -2281,6 +2402,7 @@ mod tests {
             target: PathBuf::from("/srv/photos"),
             organize,
             undated,
+            prune_empty_in: None,
         }
     }
 
