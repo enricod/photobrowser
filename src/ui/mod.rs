@@ -1,11 +1,11 @@
 pub mod dialogs;
 pub mod filterbar;
-pub mod folderpanel;
+pub mod foldertree;
 pub mod grid;
 pub mod item_object;
 pub mod keys;
 pub mod openwith;
-pub mod pathbar;
+pub mod paths;
 pub mod prefs;
 pub mod state;
 pub mod style;

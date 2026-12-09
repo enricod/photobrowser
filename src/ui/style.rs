@@ -6,7 +6,7 @@ pub const THUMB_SIZE_STEP: i32 = 32;
 
 const BASE_CSS: &str = "
 .pb-cell { padding: 6px; }
-.pb-stars { font-size: 0.9em; color: @accent_color; }
+.pb-stars { font-size: 0.9em; color: white; text-shadow: 0 0 3px black, 0 0 1px black; }
 .pb-badge { font-size: 0.7em; font-weight: bold; padding: 1px 4px; margin: 4px;
             border-radius: 4px; background: alpha(black, 0.6); color: white; }
 .pb-reject { font-weight: bold; padding: 0 5px; margin: 4px; border-radius: 4px;
@@ -15,6 +15,9 @@ const BASE_CSS: &str = "
 .pb-osd { background: alpha(black, 0.6); color: white; padding: 8px 12px;
           border-radius: 8px; margin: 12px; }
 .pb-viewer { background: black; }
+/* A neutral mid grey behind the thumbnails: it does not shift the colours of the photos. */
+.pb-grid { background-color: #808080; }
+.pb-tree-selected label { font-weight: bold; }
 ";
 
 thread_local! {
