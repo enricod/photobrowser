@@ -12,6 +12,7 @@ const BASE_CSS: &str = "
 .pb-reject { font-weight: bold; padding: 0 5px; margin: 4px; border-radius: 4px;
              background: @error_bg_color; color: @error_fg_color; }
 .pb-strip-thumb { min-width: 72px; min-height: 72px; }
+.pb-strip-stars { font-size: 0.65em; }
 .pb-osd { background: alpha(black, 0.6); color: white; padding: 8px 12px;
           border-radius: 8px; margin: 12px; }
 .pb-viewer { background: black; }

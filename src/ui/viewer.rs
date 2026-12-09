@@ -96,7 +96,7 @@ impl Viewer {
         let strip_scroller = gtk::ScrolledWindow::builder()
             .child(&strip)
             .vscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_height(96)
+            .min_content_height(110)
             .build();
         let strip_revealer = gtk::Revealer::builder()
             .child(&strip_scroller)
