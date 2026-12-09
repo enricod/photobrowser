@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gtk::gdk;
+use gtk::{gdk, glib};
 use gtk::prelude::*;
 
 use super::grid::thumb_factory;
@@ -26,6 +26,32 @@ pub fn info_text(item: &Item, exif: Option<&ExifInfo>) -> String {
     lines.join("\n")
 }
 
+/// The point of an image shown contained (scaled to fit, centred, with bands beside or
+/// above it) in a widget of size `widget`, under `at` in the widget: fractions of the
+/// image's width and height. A point in a band goes to the image's nearest edge; an image
+/// or widget with no size gives its centre.
+fn image_point(widget: (f64, f64), image: (f64, f64), at: (f64, f64)) -> (f64, f64) {
+    let ((ww, wh), (iw, ih)) = (widget, image);
+    if ww <= 0.0 || wh <= 0.0 || iw <= 0.0 || ih <= 0.0 {
+        return (0.5, 0.5);
+    }
+    let scale = (ww / iw).min(wh / ih);
+    let (shown_w, shown_h) = (iw * scale, ih * scale);
+    let x = (at.0 - (ww - shown_w) / 2.0) / shown_w;
+    let y = (at.1 - (wh - shown_h) / 2.0) / shown_h;
+    (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
+}
+
+/// The scroll position that puts `fraction` of the content in the middle of the view,
+/// kept within the content.
+fn centred_value(fraction: f64, upper: f64, page: f64) -> f64 {
+    (fraction * upper - page / 2.0).clamp(0.0, (upper - page).max(0.0))
+}
+
+/// How far the image must be dragged before a drag counts as moving it: smaller jitter,
+/// as during a double-click, keeps the zoom on its point.
+const DRAG_THRESHOLD: f64 = 8.0;
+
 pub struct Viewer {
     pub root: gtk::Overlay,
     scroller: gtk::ScrolledWindow,
@@ -36,6 +62,9 @@ pub struct Viewer {
     zoom: Cell<Zoom>,
     current: RefCell<Option<ItemObject>>,
     drag_origin: Cell<(f64, f64)>,
+    /// At 100%, the point of the image (fractions of its size) kept in the middle of the
+    /// view while the image is laid out, until the user moves it.
+    focus: Cell<Option<(f64, f64)>>,
 }
 
 impl Viewer {
@@ -97,13 +126,17 @@ impl Viewer {
             zoom: Cell::new(Zoom::Fit),
             current: RefCell::new(None),
             drag_origin: Cell::new((0.0, 0.0)),
+            focus: Cell::new(None),
         });
 
         let click = gtk::GestureClick::new();
         let s = state.clone();
-        click.connect_pressed(move |_, n_press, _, _| {
-            if n_press == 2 {
-                s.toggle_zoom();
+        let v = Rc::downgrade(&viewer);
+        click.connect_pressed(move |_, n_press, x, y| {
+            if n_press == 2
+                && let Some(v) = v.upgrade()
+            {
+                s.toggle_zoom(v.point_at(x, y));
             }
         });
         viewer.scroller.add_controller(click);
@@ -121,12 +154,39 @@ impl Viewer {
         let v = Rc::downgrade(&viewer);
         drag.connect_drag_update(move |_, dx, dy| {
             if let Some(v) = v.upgrade() {
+                if dx.abs().max(dy.abs()) < DRAG_THRESHOLD && v.focus.get().is_some() {
+                    return;
+                }
+                v.focus.set(None);
                 let (h, vv) = v.drag_origin.get();
                 v.scroller.hadjustment().set_value(h - dx);
                 v.scroller.vadjustment().set_value(vv - dy);
             }
         });
         viewer.scroller.add_controller(drag);
+
+        // Scrolling by hand also lets go of the zoom's point.
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let v = Rc::downgrade(&viewer);
+        wheel.connect_scroll(move |_, _, _| {
+            if let Some(v) = v.upgrade() {
+                v.focus.set(None);
+            }
+            glib::Propagation::Proceed
+        });
+        viewer.scroller.add_controller(wheel);
+
+        // The image's size at 100% is known only once it is laid out, and changes again
+        // when the full-resolution image replaces the preview: centre the point each time.
+        for adjustment in [viewer.scroller.hadjustment(), viewer.scroller.vadjustment()] {
+            let v = Rc::downgrade(&viewer);
+            adjustment.connect_changed(move |_| {
+                if let Some(v) = v.upgrade() {
+                    v.centre_on_focus();
+                }
+            });
+        }
 
         let s = state.clone();
         strip.connect_activate(move |_, pos| s.show_at(pos));
@@ -144,7 +204,7 @@ impl Viewer {
     /// Shows `obj` at fit-to-window; the caller supplies the first texture.
     pub fn set_current(&self, obj: &ItemObject, info: &str) {
         *self.current.borrow_mut() = Some(obj.clone());
-        self.set_zoom(Zoom::Fit);
+        self.set_zoom(Zoom::Fit, (0.5, 0.5));
         self.picture.set_paintable(None::<&gdk::Paintable>);
         self.info.set_label(info);
     }
@@ -157,14 +217,47 @@ impl Viewer {
         self.zoom.get()
     }
 
-    pub fn set_zoom(&self, zoom: Zoom) {
+    /// Zooms to `zoom`; at 100%, with the image's point `focus` (fractions of its size) in
+    /// the middle of the view.
+    pub fn set_zoom(&self, zoom: Zoom, focus: (f64, f64)) {
         self.zoom.set(zoom);
+        self.focus.set((zoom == Zoom::Actual).then_some(focus));
         let (policy, shrink) = match zoom {
             Zoom::Fit => (gtk::PolicyType::Never, true),
             Zoom::Actual => (gtk::PolicyType::Automatic, false),
         };
         self.scroller.set_policy(policy, policy);
         self.picture.set_can_shrink(shrink);
+        self.centre_on_focus();
+    }
+
+    /// The point of the image under `(x, y)` in the viewer, as `set_zoom` takes it.
+    pub fn point_at(&self, x: f64, y: f64) -> (f64, f64) {
+        let at = self
+            .scroller
+            .compute_point(&self.picture, &gtk::graphene::Point::new(x as f32, y as f32))
+            .map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())));
+        let image = self.picture.paintable().map_or((0.0, 0.0), |p| {
+            (p.intrinsic_width() as f64, p.intrinsic_height() as f64)
+        });
+        let widget = (self.picture.width() as f64, self.picture.height() as f64);
+        image_point(widget, image, at)
+    }
+
+    fn centre_on_focus(&self) {
+        let Some((fx, fy)) = self.focus.get() else {
+            return;
+        };
+        for (adjustment, fraction) in [
+            (self.scroller.hadjustment(), fx),
+            (self.scroller.vadjustment(), fy),
+        ] {
+            adjustment.set_value(centred_value(
+                fraction,
+                adjustment.upper(),
+                adjustment.page_size(),
+            ));
+        }
     }
 
     pub fn set_info(&self, text: &str) {
@@ -208,6 +301,42 @@ mod tests {
         i.rating = rating;
         i.rejected = rejected;
         i
+    }
+
+    #[test]
+    fn a_click_maps_to_the_point_of_the_fitted_image_under_it() {
+        // A 400x200 image fitted in 400x400: scaled 1:1, with 100px bands above and below.
+        assert_eq!(image_point((400.0, 400.0), (400.0, 200.0), (200.0, 200.0)), (0.5, 0.5));
+        assert_eq!(image_point((400.0, 400.0), (400.0, 200.0), (100.0, 150.0)), (0.25, 0.25));
+        // Scaled down by half: a 800x400 image in the same widget gives the same fractions.
+        assert_eq!(image_point((400.0, 400.0), (800.0, 400.0), (300.0, 250.0)), (0.75, 0.75));
+    }
+
+    #[test]
+    fn a_click_outside_the_fitted_image_goes_to_its_nearest_edge() {
+        assert_eq!(image_point((400.0, 400.0), (400.0, 200.0), (200.0, 20.0)), (0.5, 0.0));
+        assert_eq!(image_point((400.0, 400.0), (400.0, 200.0), (200.0, 390.0)), (0.5, 1.0));
+    }
+
+    #[test]
+    fn an_image_of_unknown_size_zooms_to_its_centre() {
+        assert_eq!(image_point((400.0, 400.0), (0.0, 0.0), (10.0, 10.0)), (0.5, 0.5));
+        assert_eq!(image_point((0.0, 0.0), (400.0, 200.0), (10.0, 10.0)), (0.5, 0.5));
+    }
+
+    #[test]
+    fn the_scroll_puts_the_point_in_the_middle_of_the_view() {
+        // 4000px wide image, 1000px view: the centre is reached at 1500.
+        assert_eq!(centred_value(0.5, 4000.0, 1000.0), 1500.0);
+        assert_eq!(centred_value(0.25, 4000.0, 1000.0), 500.0);
+    }
+
+    #[test]
+    fn the_scroll_stops_at_the_image_edges() {
+        assert_eq!(centred_value(0.0, 4000.0, 1000.0), 0.0);
+        assert_eq!(centred_value(1.0, 4000.0, 1000.0), 3000.0);
+        // An image smaller than the view does not scroll.
+        assert_eq!(centred_value(0.5, 800.0, 1000.0), 0.0);
     }
 
     #[test]

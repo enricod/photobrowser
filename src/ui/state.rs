@@ -1344,14 +1344,16 @@ impl AppState {
         }
     }
 
-    pub fn toggle_zoom(self: &Rc<Self>) {
+    /// Switches between fit and 100%; at 100%, `focus` (fractions of the image's size) is
+    /// put in the middle of the view.
+    pub fn toggle_zoom(self: &Rc<Self>, focus: (f64, f64)) {
         let viewer = self.widgets().viewer.clone();
         let Some(obj) = viewer.current() else { return };
         let zoom = match viewer.zoom() {
             Zoom::Fit => Zoom::Actual,
             Zoom::Actual => Zoom::Fit,
         };
-        viewer.set_zoom(zoom);
+        viewer.set_zoom(zoom, focus);
         let cached = self.cached_full(obj.id(), zoom);
         match cached {
             Some(texture) => viewer.set_texture(&texture),
