@@ -49,6 +49,7 @@ pub fn decode_for_display(
             orientation_of_path(&file.path),
         ),
         FileKind::Raw => raw::decode_raw_preview(&file.path, max_edge)?,
+        FileKind::Jxl => return Err(DecodeError::Image("JXL not yet supported".into())),
     };
     let img = pixels::resize_to_fit(img, max_edge, quality);
     Ok(pixels::apply_orientation(img, orientation))

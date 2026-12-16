@@ -11,6 +11,7 @@ pub enum FileKind {
     Jpeg,
     Png,
     Tiff,
+    Jxl,
     Raw,
 }
 
@@ -21,6 +22,7 @@ impl FileKind {
             "jpg" | "jpeg" => Some(FileKind::Jpeg),
             "png" => Some(FileKind::Png),
             "tif" | "tiff" => Some(FileKind::Tiff),
+            "jxl" => Some(FileKind::Jxl),
             e if RAW_EXTS.contains(&e) => Some(FileKind::Raw),
             _ => None,
         }
@@ -114,6 +116,12 @@ pub fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jxl_extension_is_recognised() {
+        assert_eq!(FileKind::from_path(Path::new("a.jxl")), Some(FileKind::Jxl));
+        assert_eq!(FileKind::from_path(Path::new("A.JXL")), Some(FileKind::Jxl));
+    }
 
     fn mf(p: &str) -> MediaFile {
         MediaFile {
