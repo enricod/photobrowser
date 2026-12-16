@@ -1,6 +1,7 @@
 pub mod generic;
 pub mod helper;
 pub mod jpeg;
+pub mod jxl;
 pub mod pixels;
 pub mod raw;
 
@@ -24,6 +25,8 @@ pub enum DecodeError {
     Jpeg(String),
     #[error("image: {0}")]
     Image(String),
+    #[error("JXL: {0}")]
+    Jxl(String),
     #[error("RAW: {0}")]
     Raw(String),
     #[error("decoder crashed")]
@@ -49,6 +52,8 @@ pub fn decode_for_display(
             orientation_of_path(&file.path),
         ),
         FileKind::Raw => raw::decode_raw_preview(&file.path, max_edge)?,
+        // Upright already: JXL orientation is in the codestream, applied by the decoder.
+        FileKind::Jxl => (jxl::decode_jxl(&file.path)?, 1),
     };
     let img = pixels::resize_to_fit(img, max_edge, quality);
     Ok(pixels::apply_orientation(img, orientation))
@@ -155,6 +160,87 @@ mod tests {
         let p = dir.path().join("empty.jpg");
         std::fs::write(&p, b"").unwrap();
         assert!(decode_for_display(&media(p), 256, Quality::Fast).is_err());
+    }
+
+    fn jxl_fixture(name: &str) -> MediaFile {
+        media(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/jxl")
+                .join(name),
+        )
+    }
+
+    fn decode_jxl_fixture(name: &str) -> Rgba {
+        decode_for_display(&jxl_fixture(name), 0, Quality::High).unwrap()
+    }
+
+    #[test]
+    fn decodes_jxl_and_resizes() {
+        let img = decode_jxl_fixture("two_tone.jxl");
+        assert_eq!((img.width, img.height), (64, 32));
+        assert_eq!(img.pixel(8, 16), [255, 0, 0, 255]);
+        assert_eq!(img.pixel(56, 16), [0, 255, 0, 255]);
+        let t = decode_for_display(&jxl_fixture("two_tone.jxl"), 32, Quality::Fast).unwrap();
+        assert_eq!((t.width, t.height), (32, 16));
+    }
+
+    #[test]
+    fn decodes_16bit_jxl() {
+        let img = decode_jxl_fixture("two_tone_16bit.jxl");
+        assert_eq!((img.width, img.height), (64, 32));
+        assert_eq!(img.pixel(8, 16), [255, 0, 0, 255]);
+        assert_eq!(img.pixel(56, 16), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn decodes_grayscale_jxl() {
+        let img = decode_jxl_fixture("gray.jxl");
+        assert_eq!((img.width, img.height), (16, 16));
+        assert_eq!(img.pixel(5, 5), [100, 100, 100, 255]);
+    }
+
+    #[test]
+    fn decodes_alpha_jxl() {
+        let img = decode_jxl_fixture("alpha.jxl");
+        assert_eq!(img.pixel(5, 5), [0, 0, 255, 128]);
+    }
+
+    #[test]
+    fn decodes_p3_jxl() {
+        let img = decode_jxl_fixture("p3_red.jxl");
+        assert_eq!((img.width, img.height), (16, 16));
+        assert!(img.pixel(5, 5)[0] > 240, "{:?}", img.pixel(5, 5));
+    }
+
+    #[test]
+    fn jxl_orientation_applied_once() {
+        // Orientation 6 in both the codestream and the embedded Exif.
+        let img = decode_jxl_fixture("rot6.jxl");
+        assert_eq!((img.width, img.height), (32, 64));
+        let top = img.pixel(16, 4);
+        let bottom = img.pixel(16, 60);
+        assert!(top[0] > 200 && top[1] < 80, "top should be red: {top:?}");
+        assert!(
+            bottom[1] > 200 && bottom[0] < 80,
+            "bottom should be green: {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn garbage_jxl_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bad.jxl");
+        std::fs::write(&p, b"garbage").unwrap();
+        assert!(guarded(|| decode_for_display(&media(p), 256, Quality::Fast)).is_err());
+    }
+
+    #[test]
+    fn truncated_jxl_is_error() {
+        let full = std::fs::read(jxl_fixture("two_tone_16bit.jxl").path).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cut.jxl");
+        std::fs::write(&p, &full[..20]).unwrap();
+        assert!(guarded(|| decode_for_display(&media(p), 256, Quality::Fast)).is_err());
     }
 
     #[test]

@@ -50,7 +50,7 @@ impl FilterState {
             TypeFilter::All => true,
             TypeFilter::Raw => has(FileKind::Raw),
             TypeFilter::Jpeg => has(FileKind::Jpeg),
-            TypeFilter::Other => has(FileKind::Png) || has(FileKind::Tiff),
+            TypeFilter::Other => has(FileKind::Png) || has(FileKind::Tiff) || has(FileKind::Jxl),
         };
         if !kind_ok {
             return false;
@@ -160,6 +160,18 @@ mod tests {
         };
         assert!(raw.matches(&pair) && jpeg.matches(&pair) && !other.matches(&pair));
         assert!(!raw.matches(&png) && !jpeg.matches(&png) && other.matches(&png));
+    }
+
+    #[test]
+    fn jxl_counts_as_other_type() {
+        let jxl = item(&["/p/c.jxl"], 0, false);
+        let filter = |kind| FilterState {
+            kind,
+            ..Default::default()
+        };
+        assert!(filter(TypeFilter::Other).matches(&jxl));
+        assert!(!filter(TypeFilter::Jpeg).matches(&jxl));
+        assert!(!filter(TypeFilter::Raw).matches(&jxl));
     }
 
     #[test]
